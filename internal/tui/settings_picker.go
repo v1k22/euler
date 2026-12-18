@@ -17,6 +17,7 @@ const (
 	settingAutoCompactContextKey = "auto-compaction-context"
 	settingEnhancedStepsKey      = "enhanced-steps"
 	settingEnhancedModelKey      = "enhanced-model"
+	settingImportSkillsKey       = "import-skills"
 )
 
 var autoCompactPresets = []int{
@@ -109,6 +110,16 @@ var settingItems = []settingItem{
 			s.EnhancedModel = ids[next]
 		},
 	},
+	{
+		key:         settingImportSkillsKey,
+		description: "Import skills from other harnesses (Pi, Claude, Codex, OpenCode, AGY); false = ~/.euler/skills only",
+		formatValue: func(s settings.Settings) string {
+			return strconv.FormatBool(s.ImportSkills)
+		},
+		cycle: func(_ *App, s *settings.Settings, _ int) {
+			s.ImportSkills = !s.ImportSkills
+		},
+	},
 }
 
 func cycleIntPreset(presets []int, cur, delta int) int {
@@ -178,14 +189,24 @@ func (m *App) handleSettingsCommand(cmdText string, ctx *termui.Context) {
 			draft.EnhancedModel = modelID
 			m.applySettings(draft, ctx)
 			return
+
+		case settingImportSkillsKey:
+			b, err := settings.ParseBool(rawVal)
+			if err != nil {
+				m.commitBlock(transcriptBlock{kind: blockError, text: err.Error()}, ctx)
+				return
+			}
+			draft.ImportSkills = b
+			m.applySettings(draft, ctx)
+			return
 		}
 	}
 
 	if len(fields) >= 2 {
 		m.commitBlock(transcriptBlock{
 			kind: blockError,
-			text: fmt.Sprintf("usage: /settings | /settings %s <true|false> | /settings %s <200K|500K|...> | /settings %s <1..50> | /settings %s <model-id>",
-				settingAutoCompactEnabledKey, settingAutoCompactContextKey, settingEnhancedStepsKey, settingEnhancedModelKey),
+			text: fmt.Sprintf("usage: /settings | /settings %s <true|false> | /settings %s <200K|500K|...> | /settings %s <1..50> | /settings %s <model-id> | /settings %s <true|false>",
+				settingAutoCompactEnabledKey, settingAutoCompactContextKey, settingEnhancedStepsKey, settingEnhancedModelKey, settingImportSkillsKey),
 		}, ctx)
 		return
 	}
@@ -254,9 +275,13 @@ func (m *App) handleSettingsPickerKey(ev termui.KeyEvent, ctx *termui.Context) {
 }
 
 func (m *App) applySettings(next settings.Settings, ctx *termui.Context) {
+	importChanged := next.ImportSkills != m.userSettings.ImportSkills
 	m.userSettings = next
 	if m.agent != nil {
 		m.agent.SetAutoCompact(next.AutoCompact, next.AutoCompactTokens)
+	}
+	if importChanged {
+		m.reloadSkills()
 	}
 	if m.settingsStore != nil {
 		if err := m.settingsStore.Save(next); err != nil {
@@ -267,13 +292,18 @@ func (m *App) applySettings(next settings.Settings, ctx *termui.Context) {
 			return
 		}
 	}
+	msg := fmt.Sprintf("Updated settings: %s=%v, %s=%s, %s=%d, %s=%s, %s=%v",
+		settingAutoCompactEnabledKey, next.AutoCompact,
+		settingAutoCompactContextKey, settings.FormatTokens(next.AutoCompactTokens),
+		settingEnhancedStepsKey, settings.NormalizeEnhancedSteps(next.EnhancedSteps),
+		settingEnhancedModelKey, next.EnhancedModel,
+		settingImportSkillsKey, next.ImportSkills)
+	if importChanged {
+		msg += fmt.Sprintf(" (%d skills loaded)", len(m.skills))
+	}
 	m.commitBlock(transcriptBlock{
 		kind: blockSystem,
-		text: fmt.Sprintf("Updated settings: %s=%v, %s=%s, %s=%d, %s=%s",
-			settingAutoCompactEnabledKey, next.AutoCompact,
-			settingAutoCompactContextKey, settings.FormatTokens(next.AutoCompactTokens),
-			settingEnhancedStepsKey, settings.NormalizeEnhancedSteps(next.EnhancedSteps),
-			settingEnhancedModelKey, next.EnhancedModel),
+		text: msg,
 	}, ctx)
 }
 

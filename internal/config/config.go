@@ -44,6 +44,7 @@ type Config struct {
 	ThinkingEffort     string
 	SessionsDir        string
 	SettingsPath       string
+	AuthPath           string
 	SkillsDir          string
 	SystemPrompt       string
 	SystemPromptPath   string
@@ -53,13 +54,11 @@ type Config struct {
 	EnhancedPromptPath string
 }
 
-// Load reads configuration from environment variables and loads the system
-// prompt from prompt/system.md (with graceful fallback to DefaultSystemPromptText).
+// Load reads configuration from environment variables and loads the runtime
+// prompt files. DEEPSEEK_API_KEY is optional here because interactive users can
+// authenticate via /login (persisted in ~/.euler/auth.json).
 func Load() (Config, error) {
 	apiKey := strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY"))
-	if apiKey == "" {
-		return Config{}, errors.New("DEEPSEEK_API_KEY environment variable is not set")
-	}
 
 	baseURL := strings.TrimSpace(os.Getenv("DEEPSEEK_BASE_URL"))
 	if baseURL == "" {
@@ -79,6 +78,7 @@ func Load() (Config, error) {
 
 	sessionsDir := strings.TrimSpace(os.Getenv("EULER_SESSIONS_DIR"))
 	settingsPath := strings.TrimSpace(os.Getenv("EULER_SETTINGS_FILE"))
+	authPath := strings.TrimSpace(os.Getenv("EULER_AUTH_FILE"))
 	skillsDir := strings.TrimSpace(os.Getenv("EULER_SKILLS_DIR"))
 
 	systemPrompt, promptPath, err := loadPromptFile("EULER_SYSTEM_PROMPT_FILE", DefaultSystemPromptRel, DefaultSystemPromptText)
@@ -103,6 +103,7 @@ func Load() (Config, error) {
 		ThinkingEffort:     thinking,
 		SessionsDir:        sessionsDir,
 		SettingsPath:       settingsPath,
+		AuthPath:           authPath,
 		SkillsDir:          skillsDir,
 		SystemPrompt:       systemPrompt,
 		SystemPromptPath:   promptPath,

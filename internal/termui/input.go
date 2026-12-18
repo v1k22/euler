@@ -1,6 +1,7 @@
 package termui
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 
@@ -8,18 +9,33 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
+const (
+	pasteSentinelBase     rune = 0xE000
+	pasteSentinelMaxCount      = 4096
+	largeSingleLineRunes       = 200
+)
+
+type pasteChunk struct {
+	label   string
+	content string
+}
+
 // TextInput is a lightweight, UTF-8-aware single-line terminal input widget.
 type TextInput struct {
-	Prompt           string
-	Placeholder      string
-	PromptStyle      lipgloss.Style
-	TextStyle        lipgloss.Style
-	PlaceholderStyle lipgloss.Style
-	CursorStyle      lipgloss.Style
-	CharLimit        int
-	Width            int
+	Prompt              string
+	Placeholder         string
+	PromptStyle         lipgloss.Style
+	TextStyle           lipgloss.Style
+	PasteStyle          lipgloss.Style
+	PlaceholderStyle    lipgloss.Style
+	CursorStyle         lipgloss.Style
+	EchoMask            rune // when non-zero (e.g. '•'), masks rendered characters in View()
+	CollapseLargePastes bool // when true, multi-line or long pastes collapse into atomic "[pasted N lines]" chips
+	CharLimit           int
+	Width               int
 
 	runes   []rune
+	pastes  []pasteChunk
 	cursor  int
 	offset  int
 	focused bool
@@ -39,11 +55,58 @@ func (t *TextInput) Focus()        { t.focused = true }
 func (t *TextInput) Blur()         { t.focused = false }
 func (t *TextInput) Focused() bool { return t.focused }
 
+// Value returns the display representation of the input (with collapsed paste chips
+// rendered as "[pasted N lines]"). Use ExpandedValue() to obtain full verbatim pasted text.
 func (t *TextInput) Value() string {
-	return string(t.runes)
+	return t.DisplayValue()
+}
+
+// DisplayValue returns the compact display text, substituting paste markers with their labels.
+func (t *TextInput) DisplayValue() string {
+	if len(t.pastes) == 0 {
+		return string(t.runes)
+	}
+	var b strings.Builder
+	for _, r := range t.runes {
+		if ch, ok := t.pasteAt(r); ok {
+			b.WriteString(ch.label)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// ExpandedValue returns the full text with every collapsed paste chip expanded back
+// to its exact original multi-line content.
+func (t *TextInput) ExpandedValue() string {
+	if len(t.pastes) == 0 {
+		return string(t.runes)
+	}
+	var b strings.Builder
+	for _, r := range t.runes {
+		if ch, ok := t.pasteAt(r); ok {
+			b.WriteString(ch.content)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func (t *TextInput) pasteAt(r rune) (pasteChunk, bool) {
+	if r < pasteSentinelBase {
+		return pasteChunk{}, false
+	}
+	idx := int(r - pasteSentinelBase)
+	if idx < 0 || idx >= len(t.pastes) {
+		return pasteChunk{}, false
+	}
+	return t.pastes[idx], true
 }
 
 func (t *TextInput) SetValue(s string) {
+	t.pastes = nil
 	r := []rune(s)
 	if t.CharLimit > 0 && len(r) > t.CharLimit {
 		r = r[:t.CharLimit]
@@ -75,7 +138,27 @@ func (t *TextInput) HandleKey(ev KeyEvent) bool {
 		return true
 
 	case KeyPaste:
-		// Flatten pasted newlines/tabs into single spaces for single-line prompt input.
+		if ev.Text == "" {
+			return false
+		}
+		if t.CollapseLargePastes && len(t.pastes) < pasteSentinelMaxCount {
+			norm := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(ev.Text)
+			lineCount := countPastedLines(norm)
+			if lineCount >= 2 || len([]rune(norm)) >= largeSingleLineRunes {
+				label := fmt.Sprintf("[pasted %d chars]", len([]rune(norm)))
+				if lineCount >= 2 {
+					label = fmt.Sprintf("[pasted %d lines]", lineCount)
+				}
+				sentinel := pasteSentinelBase + rune(len(t.pastes))
+				t.pastes = append(t.pastes, pasteChunk{
+					label:   label,
+					content: norm,
+				})
+				t.insertRunes([]rune{sentinel})
+				return true
+			}
+		}
+		// Flatten short single-line pasted newlines/tabs into single spaces.
 		clean := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\t", " ").Replace(ev.Text)
 		if clean == "" {
 			return false
@@ -230,6 +313,37 @@ func (t *TextInput) visibleCols() int {
 	return t.Width
 }
 
+func countPastedLines(s string) int {
+	trimmed := strings.TrimSuffix(s, "\n")
+	if trimmed == "" {
+		return 1
+	}
+	return strings.Count(trimmed, "\n") + 1
+}
+
+func (t *TextInput) tokenDisplay(r rune) (text string, isPaste bool) {
+	if t.EchoMask != 0 {
+		return string(t.EchoMask), false
+	}
+	if ch, ok := t.pasteAt(r); ok {
+		return ch.label, true
+	}
+	return string(r), false
+}
+
+func (t *TextInput) tokenWidth(r rune) int {
+	text, _ := t.tokenDisplay(r)
+	return runewidth.StringWidth(text)
+}
+
+func (t *TextInput) sliceDisplayWidth(rs []rune) int {
+	w := 0
+	for _, r := range rs {
+		w += t.tokenWidth(r)
+	}
+	return w
+}
+
 func (t *TextInput) clampOffset() {
 	if t.offset > t.cursor {
 		t.offset = t.cursor
@@ -238,20 +352,12 @@ func (t *TextInput) clampOffset() {
 		t.offset = 0
 	}
 	maxCols := t.visibleCols() - 1 // reserve 1 cell for trailing cursor block
-	for t.offset < t.cursor && runesDisplayWidth(t.runes[t.offset:t.cursor]) > maxCols {
+	for t.offset < t.cursor && t.sliceDisplayWidth(t.runes[t.offset:t.cursor]) > maxCols {
 		t.offset++
 	}
 }
 
-func runesDisplayWidth(rs []rune) int {
-	w := 0
-	for _, r := range rs {
-		w += runewidth.RuneWidth(r)
-	}
-	return w
-}
-
-// View renders the prompt, visible text (or placeholder), and styled block cursor.
+// View renders the prompt, visible text (or placeholder), collapsed paste chips, and styled block cursor.
 func (t TextInput) View() string {
 	prompt := t.PromptStyle.Render(t.Prompt)
 
@@ -275,16 +381,42 @@ func (t TextInput) View() string {
 	end := t.offset
 	used := 0
 	for end < len(t.runes) {
-		rw := runewidth.RuneWidth(t.runes[end])
+		rw := t.tokenWidth(t.runes[end])
 		if used+rw > maxCols {
+			if end == t.offset {
+				// Always show at least one token even if terminal is narrower than a chip.
+				end++
+			}
 			break
 		}
 		used += rw
 		end++
 	}
 
+	renderRange := func(start, stop int) string {
+		var out strings.Builder
+		var plain strings.Builder
+		flushPlain := func() {
+			if plain.Len() > 0 {
+				out.WriteString(t.TextStyle.Render(plain.String()))
+				plain.Reset()
+			}
+		}
+		for i := start; i < stop; i++ {
+			txt, isPaste := t.tokenDisplay(t.runes[i])
+			if isPaste {
+				flushPlain()
+				out.WriteString(t.PasteStyle.Render(txt))
+			} else {
+				plain.WriteString(txt)
+			}
+		}
+		flushPlain()
+		return out.String()
+	}
+
 	if !t.focused {
-		return prompt + t.TextStyle.Render(string(t.runes[t.offset:end]))
+		return prompt + renderRange(t.offset, end)
 	}
 
 	cursorIdx := t.cursor
@@ -295,16 +427,17 @@ func (t TextInput) View() string {
 		cursorIdx = end
 	}
 
-	before := string(t.runes[t.offset:cursorIdx])
+	before := renderRange(t.offset, cursorIdx)
 	var cursorCell, after string
 	if cursorIdx < len(t.runes) && cursorIdx < end {
-		cursorCell = t.CursorStyle.Reverse(true).Render(string(t.runes[cursorIdx]))
-		after = string(t.runes[cursorIdx+1 : end])
+		txt, _ := t.tokenDisplay(t.runes[cursorIdx])
+		cursorCell = t.CursorStyle.Reverse(true).Render(txt)
+		after = renderRange(cursorIdx+1, end)
 	} else {
 		cursorCell = t.CursorStyle.Reverse(true).Render(" ")
 	}
 
-	return prompt + t.TextStyle.Render(before) + cursorCell + t.TextStyle.Render(after)
+	return prompt + before + cursorCell + after
 }
 
 func truncateRunesToCols(rs []rune, maxCols int) string {

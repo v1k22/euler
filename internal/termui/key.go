@@ -293,7 +293,7 @@ func (k *keyReader) decodeCSI() KeyEvent {
 
 func (k *keyReader) decodeBracketedPaste() KeyEvent {
 	var out bytes.Buffer
-	const maxPasteBytes = 128 * 1024
+	const maxPasteBytes = 1024 * 1024
 
 	for out.Len() < maxPasteBytes {
 		b, ok := k.readByte()

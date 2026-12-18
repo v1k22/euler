@@ -15,6 +15,22 @@ func (m *App) SetSkills(list []skills.Skill) {
 	m.skills = append([]skills.Skill(nil), list...)
 }
 
+// SetSkillsConfig binds the base system prompt, optional skills directory override,
+// and initial discovered skills so toggling /settings import-skills reloads live.
+func (m *App) SetSkillsConfig(baseSystemPrompt, skillsDirOverride string, list []skills.Skill) {
+	m.baseSystemPrompt = baseSystemPrompt
+	m.skillsDirOverride = skillsDirOverride
+	m.SetSkills(list)
+}
+
+func (m *App) reloadSkills() {
+	discovered := skills.DiscoverAll(m.workDir, m.skillsDirOverride, m.userSettings.ImportSkills)
+	m.SetSkills(discovered)
+	if m.agent != nil && m.baseSystemPrompt != "" {
+		m.agent.SetSystemPrompt(m.baseSystemPrompt + skills.FormatForSystemPrompt(discovered))
+	}
+}
+
 func (m *App) handleSkillsCommand(cmdText string, ctx *termui.Context) {
 	m.input.SetValue("")
 	m.histIdx = -1
@@ -84,11 +100,19 @@ func (m *App) renderSkillsList() string {
 
 	if len(m.skills) == 0 {
 		header := stylePickerTitle.Render("Skills") + styleHeaderMeta.Render(" · 0 loaded")
-		hint := styleHeaderMeta.Width(cw).Render("Add skills under ~/.euler/skills/<name>/SKILL.md or .euler/skills/<name>/SKILL.md (also scans .agents, .pi, .claude, .codex, .opencode, and Antigravity).")
+		hintText := "Add skills under ~/.euler/skills/<name>/SKILL.md or .euler/skills/<name>/SKILL.md."
+		if !m.userSettings.ImportSkills {
+			hintText += " Run /settings import-skills true to also import from Pi, Claude, Codex, OpenCode & Antigravity."
+		}
+		hint := styleHeaderMeta.Width(cw).Render(hintText)
 		return padBlock.Render(lipgloss.JoinVertical(lipgloss.Left, header, hint))
 	}
 
-	header := stylePickerTitle.Render("Skills") + styleHeaderMeta.Render(fmt.Sprintf(" · %d loaded (deduplicated)", len(m.skills)))
+	scopeNote := "~/.euler/skills only"
+	if m.userSettings.ImportSkills {
+		scopeNote = "all harnesses, deduplicated"
+	}
+	header := stylePickerTitle.Render("Skills") + styleHeaderMeta.Render(fmt.Sprintf(" · %d loaded (%s)", len(m.skills), scopeNote))
 	lines := make([]string, 0, len(m.skills)+2)
 	lines = append(lines, header)
 

@@ -39,12 +39,17 @@ func (m *App) renderStartupBanner() string {
 		skillsPart = fmt.Sprintf("  ·  %d skills", len(m.skills))
 	}
 
+	hintLine := " Type a prompt below and press Enter (/login, /model, /effort, /views, /skills, /q)."
+	if m.agent != nil && !m.agent.HasAPIKey() {
+		hintLine = " No DeepSeek API key configured yet — run /login to paste your API key and get started."
+	}
+
 	return lipgloss.JoinVertical(
 		lipgloss.Left,
 		header,
 		"",
 		styleHeaderMeta.Render(" "+m.modelName+"  ·  thinking: ")+renderFooterEffortValue(m.thinkingEffort)+styleHeaderMeta.Render("  ·  tool: bash"+skillsPart),
-		styleHeaderMeta.Render(" Type a prompt below and press Enter (/model, /effort, /views, /skills, /resume, /q)."),
+		styleHeaderMeta.Render(hintLine),
 	)
 }
 

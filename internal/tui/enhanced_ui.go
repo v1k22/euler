@@ -174,7 +174,10 @@ func (m *App) handleEnhancedSummary(msg enhancedSummaryMsg, ctx *termui.Context)
 
 	m.drainReadyEnhancedSummaries(ctx)
 
-	if (st.holdingAnswer || st.turnDone) && !m.hasPendingEnhancedBatches() {
+	// Only release the queued final answer once the answer stream itself has ended
+	// (confirming HasToolCalls==false and dispatching any leftover unsummarized steps),
+	// OR the turn ended without an answer, AND zero unsummarized/in-flight batches remain.
+	if ((st.holdingAnswer && st.answerEnded) || st.turnDone) && len(st.unsummarized) == 0 && !m.hasPendingEnhancedBatches() {
 		m.releaseQueuedAnswer(ctx)
 	}
 }

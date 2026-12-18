@@ -115,6 +115,15 @@ func (a *Agent) Reset() {
 	a.SetHistory(nil)
 }
 
+// SetSystemPrompt updates the agent's system prompt for new sessions (and immediately
+// updates history[0] if no user messages have been sent yet, preserving active KV cache).
+func (a *Agent) SetSystemPrompt(prompt string) {
+	a.systemPrompt = prompt
+	if len(a.history) == 1 && a.history[0].Role == "system" {
+		a.history[0].Content = prompt
+	}
+}
+
 // SetHistory replaces the session chain (used when resuming or resetting a session).
 func (a *Agent) SetHistory(msgs []llm.Message) {
 	if len(msgs) == 0 {
@@ -158,6 +167,18 @@ func (a *Agent) ThinkingEffort() string {
 // SetThinkingEffort updates the reasoning effort level.
 func (a *Agent) SetThinkingEffort(level string) {
 	a.client.SetThinkingEffort(level)
+}
+
+// HasAPIKey reports whether the underlying LLM client has a non-empty API key configured.
+func (a *Agent) HasAPIKey() bool {
+	return a.client != nil && a.client.HasAPIKey()
+}
+
+// SetAPIKey updates the underlying LLM client's API key at runtime (e.g. after /login).
+func (a *Agent) SetAPIKey(key string) {
+	if a.client != nil {
+		a.client.SetAPIKey(key)
+	}
 }
 
 // SetBackgroundManager attaches the background job manager used when bash is called with background: true.

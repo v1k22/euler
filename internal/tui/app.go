@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"euler/internal/agent"
+	"euler/internal/auth"
 	"euler/internal/bgjob"
 	"euler/internal/llm"
 	"euler/internal/session"
@@ -45,6 +46,7 @@ type uiMode int
 
 const (
 	modePrompt uiMode = iota
+	modeLoginPicker
 	modeModelPicker
 	modeEffortPicker
 	modeViewPicker
@@ -100,6 +102,7 @@ type App struct {
 	bgMgr             *bgjob.Manager
 	bgWatchStop       chan struct{}
 	store             *session.Store
+	authStore         *auth.Store
 	settingsStore     *settings.Store
 	userSettings      settings.Settings
 	settingsDraft     settings.Settings
@@ -112,7 +115,12 @@ type App struct {
 	thinkingEffort    string
 	models            []llm.ModelInfo
 	skills            []skills.Skill
+	baseSystemPrompt  string
+	skillsDirOverride string
 	mode              uiMode
+	loginStep         loginStep
+	loginIdx          int
+	loginInput        termui.TextInput
 	pickerIdx         int
 	pickerScroll      int
 	pickerEffort      string
@@ -159,8 +167,10 @@ func New(ag *agent.Agent, store *session.Store, modelName, thinkingEffort string
 	ti.Prompt = "❯ "
 	ti.PromptStyle = styleUserPrefix
 	ti.TextStyle = styleUserText
+	ti.PasteStyle = styleHeaderMeta
 	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(colorSubtle)
 	ti.CursorStyle = styleUserPrefix
+	ti.CollapseLargePastes = true
 	ti.Focus()
 	ti.CharLimit = 4096
 
@@ -177,6 +187,7 @@ func New(ag *agent.Agent, store *session.Store, modelName, thinkingEffort string
 		modelName:       modelName,
 		thinkingEffort:  thinkingEffort,
 		models:          models,
+		loginInput:      newLoginKeyInput(),
 		pickerEffort:    thinkingEffort,
 		pickerInput:     newModelSearchInput(),
 		input:           ti,
@@ -213,7 +224,7 @@ func (m *App) spinnerView() string {
 }
 
 func (m *App) fetchModelsAsync(ctx *termui.Context) {
-	if ctx == nil || m.agent == nil {
+	if ctx == nil || m.agent == nil || !m.agent.HasAPIKey() {
 		return
 	}
 	go func() {
@@ -311,6 +322,12 @@ func (m *App) resizeInputs() {
 		pickerWidth = 10
 	}
 	m.pickerInput.Width = pickerWidth
+
+	loginWidth := m.width - 16
+	if loginWidth < 10 {
+		loginWidth = 10
+	}
+	m.loginInput.Width = loginWidth
 }
 
 // OnTick advances the spinner animation while a turn or any background job is running.
@@ -335,6 +352,8 @@ func (m *App) OnEvent(ev any, ctx *termui.Context) {
 		m.tryWakeFromBackgroundJobs(ctx)
 	case compactionDoneMsg:
 		m.handleCompactionDone(msg, ctx)
+	case loginVerifiedMsg:
+		m.handleLoginVerified(msg, ctx)
 	case enhancedSummaryMsg:
 		m.handleEnhancedSummary(msg, ctx)
 	}
@@ -343,6 +362,12 @@ func (m *App) OnEvent(ev any, ctx *termui.Context) {
 // OnKey dispatches keyboard and paste events based on active uiMode.
 func (m *App) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 	switch m.mode {
+	case modeLoginPicker:
+		m.handleLoginPickerKey(ev, ctx)
+		if m.mode == modePrompt {
+			m.tryWakeFromBackgroundJobs(ctx)
+		}
+		return
 	case modeModelPicker:
 		m.handleModelPickerKey(ev, ctx)
 		if m.mode == modePrompt {
@@ -404,12 +429,13 @@ func (m *App) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 		}
 
 	case termui.KeyEnter:
-		prompt := strings.TrimSpace(m.input.Value())
-		if prompt == "" {
+		displayPrompt := strings.TrimSpace(m.input.Value())
+		expandedPrompt := strings.TrimSpace(m.input.ExpandedValue())
+		if displayPrompt == "" {
 			return
 		}
 		if m.busy {
-			if cmd, ok := findSlashCommand(strings.Fields(prompt)[0]); ok && cmd.name == "/quit" {
+			if cmd, ok := findSlashCommand(strings.Fields(displayPrompt)[0]); ok && cmd.name == "/quit" {
 				if m.cancelTurn != nil {
 					m.cancelTurn()
 				}
@@ -421,10 +447,11 @@ func (m *App) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 			if m.compacting {
 				return
 			}
-			m.sendSteer(prompt)
+			m.sendSteer(displayPrompt, expandedPrompt)
 			return
 		}
-		if strings.HasPrefix(prompt, "/") {
+		if strings.HasPrefix(displayPrompt, "/") {
+			prompt := displayPrompt
 			if suggestions := m.slashSuggestions(); len(suggestions) > 0 {
 				fields := strings.Fields(prompt)
 				if len(fields) == 1 {
@@ -438,7 +465,7 @@ func (m *App) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 			m.dispatchSlashCommand(prompt, ctx)
 			return
 		}
-		m.submitPrompt(prompt, ctx)
+		m.submitPrompt(displayPrompt, expandedPrompt, ctx)
 		return
 
 	case termui.KeyUp:
@@ -720,11 +747,24 @@ func (m *App) rerenderTranscript(ctx *termui.Context) {
 	m.replayBlocks(ctx)
 }
 
-func (m *App) submitPrompt(prompt string, ctx *termui.Context) {
-	m.promptHist = append(m.promptHist, prompt)
+func (m *App) submitPrompt(displayPrompt, expandedPrompt string, ctx *termui.Context) {
+	if m.agent != nil && !m.agent.HasAPIKey() {
+		m.input.SetValue("")
+		m.histIdx = -1
+		m.commitBlock(transcriptBlock{
+			kind: blockError,
+			text: "no DeepSeek API key configured — run /login to add your API key (or export DEEPSEEK_API_KEY)",
+		}, ctx)
+		return
+	}
+	m.promptHist = append(m.promptHist, displayPrompt)
 	m.histIdx = -1
 	m.input.SetValue("")
-	m.startTurn(prompt, true, ctx)
+	m.commitBlock(transcriptBlock{
+		kind: blockUser,
+		text: displayPrompt,
+	}, ctx)
+	m.startTurn(expandedPrompt, false, ctx)
 }
 
 func (m *App) startTurn(prompt string, commitUser bool, ctx *termui.Context) {
@@ -787,15 +827,15 @@ func (m *App) tryWakeFromBackgroundJobs(ctx *termui.Context) {
 	m.startTurn(agent.FormatBackgroundWakePrompt(done), false, ctx)
 }
 
-func (m *App) sendSteer(text string) {
-	m.promptHist = append(m.promptHist, text)
+func (m *App) sendSteer(displayText, expandedText string) {
+	m.promptHist = append(m.promptHist, displayText)
 	m.histIdx = -1
 	m.input.SetValue("")
-	m.pendingSteers = append(m.pendingSteers, text)
+	m.pendingSteers = append(m.pendingSteers, displayText)
 	m.statusLabel = "steering..."
 	if m.steerCh != nil {
 		select {
-		case m.steerCh <- text:
+		case m.steerCh <- expandedText:
 		default:
 		}
 	}
@@ -997,6 +1037,8 @@ func (m *App) finishTurn() {
 
 func (m *App) bottomPanel() string {
 	switch m.mode {
+	case modeLoginPicker:
+		return m.renderLoginPicker()
 	case modeModelPicker:
 		return m.renderModelPicker()
 	case modeEffortPicker:
@@ -1024,7 +1066,7 @@ func (m *App) showFooter() bool {
 func (m *App) View() string {
 	barLine := strings.Repeat("─", m.width)
 	var bar string
-	if m.mode == modeSessionPicker || m.mode == modeSettingsPicker {
+	if m.mode == modeSessionPicker || m.mode == modeSettingsPicker || (m.mode == modeLoginPicker && m.loginStep == loginStepProvider) {
 		bar = styleBarInactive.Render(barLine)
 	} else {
 		bar = styleBarActive.Render(barLine)
@@ -1033,6 +1075,8 @@ func (m *App) View() string {
 	inputRow := " " + m.input.View()
 	if m.mode == modeModelPicker {
 		inputRow = " " + m.pickerInput.View()
+	} else if m.mode == modeLoginPicker && m.loginStep == loginStepAPIKey {
+		inputRow = " " + m.loginInput.View()
 	}
 
 	bottom := m.bottomPanel()
@@ -1040,8 +1084,17 @@ func (m *App) View() string {
 	var footer string
 	if m.showFooter() {
 		statusPart := m.statusLabel
-		rightHint := "/model · /effort · /settings · /resume · /q "
+		if !m.busy && m.agent != nil && !m.agent.HasAPIKey() {
+			statusPart = "not logged in"
+		}
+		rightHint := "/login · /model · /effort · /settings · /resume · /q "
 		switch {
+		case m.mode == modeLoginPicker && m.loginStep == loginStepAPIKey:
+			statusPart = "enter API key"
+			rightHint = "paste key · Enter save & verify · Esc back "
+		case m.mode == modeLoginPicker:
+			statusPart = "login"
+			rightHint = "↑/↓ provider · Enter configure · Esc cancel "
 		case m.mode == modeModelPicker:
 			statusPart = "select model"
 			rightHint = "type to search · ↑/↓ select · Tab thinking · Enter confirm · Esc cancel "

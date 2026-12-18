@@ -11,13 +11,13 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	// Missing file yields auto-compact=true, 500K default, view_mode=default, enhanced_steps=5, enhanced_model=deepseek-flash.
+	// Missing file yields auto-compact=true, 500K default, view_mode=default, enhanced_steps=5, enhanced_model=deepseek-flash, import_skills=false.
 	cfg, err := store.Load()
 	if err != nil {
 		t.Fatalf("Load default: %v", err)
 	}
 	if !cfg.AutoCompact || cfg.AutoCompactTokens != 500_000 || cfg.ViewMode != DefaultViewMode ||
-		cfg.EnhancedSteps != DefaultEnhancedSteps || cfg.EnhancedModel != DefaultEnhancedModel {
+		cfg.EnhancedSteps != DefaultEnhancedSteps || cfg.EnhancedModel != DefaultEnhancedModel || cfg.ImportSkills {
 		t.Fatalf("default settings = %+v", cfg)
 	}
 
@@ -27,6 +27,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 	cfg.ViewMode = "expanded"
 	cfg.EnhancedSteps = 3
 	cfg.EnhancedModel = "deepseek-v4-pro"
+	cfg.ImportSkills = true
 	if err := store.Save(cfg); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -35,7 +36,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	if reloaded.AutoCompact || reloaded.AutoCompactTokens != 300_000 || reloaded.ViewMode != "expanded" ||
-		reloaded.EnhancedSteps != 3 || reloaded.EnhancedModel != "deepseek-v4-pro" {
+		reloaded.EnhancedSteps != 3 || reloaded.EnhancedModel != "deepseek-v4-pro" || !reloaded.ImportSkills {
 		t.Fatalf("reloaded = %+v", reloaded)
 	}
 

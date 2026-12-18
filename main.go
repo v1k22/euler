@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"euler/internal/agent"
+	"euler/internal/auth"
 	"euler/internal/bgjob"
 	"euler/internal/config"
 	"euler/internal/headless"
@@ -86,8 +87,17 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "euler: %v\n", err)
-		fmt.Fprintln(os.Stderr, "Hint: ensure DEEPSEEK_API_KEY is exported in your shell (e.g. source ~/.bashrc).")
 		os.Exit(1)
+	}
+
+	authStore, err := auth.NewStore(cfg.AuthPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "euler: auth store init error: %v\n", err)
+		os.Exit(1)
+	}
+	apiKey, _ := authStore.ResolveAPIKey(auth.ProviderDeepSeek, "DEEPSEEK_API_KEY")
+	if apiKey == "" {
+		apiKey = cfg.APIKey
 	}
 
 	store, err := session.NewStore(cfg.SessionsDir)
@@ -120,10 +130,10 @@ func main() {
 	}
 
 	wd, _ := os.Getwd()
-	discoveredSkills := skills.DiscoverAll(wd, cfg.SkillsDir)
+	discoveredSkills := skills.DiscoverAll(wd, cfg.SkillsDir, userSettings.ImportSkills)
 	systemPrompt := cfg.SystemPrompt + skills.FormatForSystemPrompt(discoveredSkills)
 
-	client := llm.NewClient(cfg.BaseURL, cfg.APIKey, activeModel, activeEffort)
+	client := llm.NewClient(cfg.BaseURL, apiKey, activeModel, activeEffort)
 	ag := agent.New(client, systemPrompt)
 	ag.SetCompactPrompt(cfg.CompactPrompt)
 	ag.SetEnhancedPrompt(cfg.EnhancedPrompt)
@@ -133,6 +143,10 @@ func main() {
 	ag.SetBackgroundManager(bgMgr)
 
 	if opts.promptSet {
+		if apiKey == "" {
+			fmt.Fprintln(os.Stderr, "euler: no DeepSeek API key configured (run `./euler` and use /login, or export DEEPSEEK_API_KEY)")
+			os.Exit(1)
+		}
 		prompt := opts.prompt
 		if prompt == "-" {
 			data, err := io.ReadAll(os.Stdin)
@@ -164,7 +178,8 @@ func main() {
 
 	app := tui.New(ag, store, activeModel, activeEffort)
 	app.SetSettingsStore(settingsStore, userSettings)
-	app.SetSkills(discoveredSkills)
+	app.SetAuthStore(authStore)
+	app.SetSkillsConfig(cfg.SystemPrompt, cfg.SkillsDir, discoveredSkills)
 	if strings.TrimSpace(opts.sessionID) != "" {
 		sess, err := store.Load(strings.TrimSpace(opts.sessionID))
 		if err != nil {

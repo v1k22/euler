@@ -60,7 +60,17 @@ func TestDiscoverAcrossAllHarnessesDeduplicatesByPriorityAndSymlink(t *testing.T
 	writeFile(t, filepath.Join(repo, ".agents", "skills", "claude-only", "SKILL.md"),
 		"---\nname: claude-only\ndescription: Project .agents override wins over global Claude.\n---\n# Override")
 
-	roots := DefaultRoots(sub, home, "")
+	// Default (importAll=false): ONLY Euler's own paths (.euler/skills and ~/.euler/skills).
+	eulerOnly := Discover(DefaultRoots(sub, home, "", false))
+	if len(eulerOnly) != 2 {
+		t.Fatalf("importAll=false discovered %d skills, want 2 (project-skill + shared-skill): %+v", len(eulerOnly), eulerOnly)
+	}
+	if eulerOnly[0].Name != "project-skill" || eulerOnly[1].Name != "shared-skill" {
+		t.Fatalf("importAll=false returned unexpected skills: %+v", eulerOnly)
+	}
+
+	// importAll=true: imports and deduplicates across Euler + all other harnesses.
+	roots := DefaultRoots(sub, home, "", true)
 	list := Discover(roots)
 
 	byName := make(map[string]Skill, len(list))

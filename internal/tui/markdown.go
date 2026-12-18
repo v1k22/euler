@@ -74,6 +74,7 @@ func (r *markdownRenderer) ensureRenderer(width int) (*glamour.TermRenderer, err
 		glamour.WithStyles(r.styleConfig()),
 		glamour.WithWordWrap(width),
 		glamour.WithTableWrap(true),
+		glamour.WithInlineTableLinks(true),
 		glamour.WithPreservedNewLines(),
 	)
 	if err != nil {

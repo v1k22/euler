@@ -243,11 +243,30 @@ This document records numbered architectural and technical design decisions for 
 - **Context:** The user wants Euler to support reusable agent skills using the `agentskills.io` `SKILL.md` standard with `~/.euler/skills` (and `.euler/skills`) as Euler's primary directories (mirroring Claude Code's `~/.claude/skills`), while automatically aggregating and deduplicating skills installed across all other harnesses (Pi, Claude Code, Codex, OpenCode, Antigravity, and universal `.agents/skills`) at startup.
 - **Decision:**
   - Create a zero-dependency `internal/skills` package (`skills.go`, `skills_test.go`) that parses `SKILL.md` (and root-level `.md`) YAML frontmatter (`name`, single/quoted/multi-line `>`/`|` `description`, `disable-model-invocation`).
-  - Discover skills in strict priority order (project overrides global; Euler native takes precedence):
-    1. **Project roots** (walking up from CWD to the `.git` repo root): `.euler/skills`, `.agents/skills`, `.pi/skills`, `.claude/skills`, `.opencode/skills`, `.codex/skills`.
-    2. **Global roots:** `~/.euler/skills` (overridable via `EULER_SKILLS_DIR`), `~/.agents/skills`, `~/.pi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`.
+  - Discover skills in strict priority order (project overrides global; Euler native takes precedence), controlled by `/settings import-skills` (`false` default):
+    - When `import-skills` is `false` (default): scans only Euler's own paths — project `.euler/skills` (walking up to `.git` root) and global `~/.euler/skills` (overridable via `EULER_SKILLS_DIR`).
+    - When `import-skills` is `true`: additionally imports and deduplicates skills across all other harnesses:
+      1. **Project roots:** `.agents/skills`, `.pi/skills`, `.claude/skills`, `.opencode/skills`, `.codex/skills`.
+      2. **Global roots:** `~/.agents/skills`, `~/.pi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`.
+    - Toggling `import-skills` in `/settings` reloads discovered skills immediately in the TUI and updates the agent's system prompt.
   - Deduplicate strictly by **both** resolved symlink real path (`filepath.EvalSymlinks`) and canonical case-insensitive skill `name` (highest priority wins), then sort alphabetically by name for deterministic KV prefix caching.
   - Inject only compact metadata (`<available_skills>` with `<name>`, `<description>`, `<location>`) into the system prompt at startup (`main.go`), instructing Euler to read `SKILL.md` via `bash` on demand (progressive disclosure) — automatically working in **both** interactive TUI and headless (`-p`) mode.
   - Display the loaded skill count in the startup banner and add `/skills` (alias `/skill`) in `internal/tui/skills_ui.go` to list all discovered skills with their origin badge (`[euler]`, `[pi]`, etc.) or explicitly invoke a skill via `/skills <name> [task]`.
 - **Rationale:** Zero duplication across harnesses, immediately unlocks the user's existing skills (`~/.pi/agent/skills`, etc.) inside Euler without copying files, keeps system prompt token cost low via progressive disclosure, preserves KV cache stability via deterministic sorting, and stays 100% compatible with headless mode.
 - **Revisit If:** We add a `/skills reload` hot-reload command or a skill enable/disable filter in `/settings`.
+
+---
+
+## Decision 017: `/login` & `/logout` Credential Management (`~/.euler/auth.json`, DeepSeek API Key)
+
+- **Date:** 2026-12-18
+- **Status:** Accepted
+- **Context:** Previously Euler required `DEEPSEEK_API_KEY` to be exported in the shell before launching, blocking new users who clone and run `./euler` directly. Inspired by Pi's `auth.json` + `/login` flow, users should be able to launch Euler immediately, run `/login`, paste their DeepSeek API key in a masked input, verify it live, and reuse it seamlessly across both TUI and headless (`-p`) sessions.
+- **Decision:**
+  - Create a dedicated `internal/auth` package storing credentials atomically in `~/.euler/auth.json` (`0700` dir, `0600` file, overridable via `EULER_AUTH_FILE`) using Pi's extensible provider-keyed schema (`{"deepseek": {"type": "api_key", "key": "..."}}`).
+  - Resolution precedence: `~/.euler/auth.json` takes priority over `DEEPSEEK_API_KEY` so running `/login` overrides any stale shell env var; `/logout` removes the stored entry and falls back to `DEEPSEEK_API_KEY` if set.
+  - Allow `config.Load()` and the interactive TUI to start without a pre-exported `DEEPSEEK_API_KEY` (showing a friendly `run /login` hint in the banner/footer and guarding prompt submission cleanly), while headless mode (`-p`) resolves credentials from `~/.euler/auth.json` or `DEEPSEEK_API_KEY` and fails fast with a clear error if neither is set.
+  - Add `EchoMask rune` on `termui.TextInput` so pasted/typed keys render as `•••••••` in the prompt bar.
+  - Implement `/login` (extensible provider selector -> masked key prompt -> `0600` atomic save -> async `GET /models` verification) and `/logout` in `internal/tui/login_ui.go`.
+- **Rationale:** Zero-friction onboarding for new users, matches Pi's battle-tested `auth.json` pattern, keeps secrets masked in the terminal and `0600` on disk, stays extensible for future providers, and works identically in interactive TUI and headless `-p` modes.
+- **Revisit If:** We add multi-provider support (OpenAI, Anthropic, Google, local OpenAI-compatible endpoints) or OAuth login flows.

@@ -20,6 +20,16 @@ type slashCommand struct {
 // slashCommands is the single source of truth for all supported slash commands.
 var slashCommands = []slashCommand{
 	{
+		name:        "/login",
+		usage:       "[provider]",
+		description: "Configure provider API key (DeepSeek)",
+	},
+	{
+		name:        "/logout",
+		usage:       "[provider]",
+		description: "Remove stored provider API key",
+	},
+	{
 		name:        "/model",
 		usage:       "[id [effort]]",
 		description: "Switch model and thinking effort",
@@ -158,7 +168,7 @@ func (m *App) dispatchSlashCommand(raw string, ctx *termui.Context) {
 		m.slashDismissed = false
 		m.commitBlock(transcriptBlock{
 			kind: blockError,
-			text: fmt.Sprintf("unknown command %q (try /model, /effort, /views, /skills, /context, /settings, /new, /resume, or /quit)", fields[0]),
+			text: fmt.Sprintf("unknown command %q (try /login, /model, /effort, /views, /skills, /context, /settings, /new, /resume, or /quit)", fields[0]),
 		}, ctx)
 		return
 	}
@@ -173,6 +183,10 @@ func (m *App) dispatchSlashCommand(raw string, ctx *termui.Context) {
 		m.stopBgWatcher()
 		m.saveCurrentSession(ctx)
 		ctx.Quit()
+	case "/login":
+		m.handleLoginCommand(normalized, ctx)
+	case "/logout":
+		m.handleLogoutCommand(normalized, ctx)
 	case "/model":
 		m.handleModelCommand(normalized, ctx)
 	case "/effort":

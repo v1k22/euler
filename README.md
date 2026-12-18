@@ -1,0 +1,141 @@
+# Euler
+
+A fast, modular personal AI terminal harness written in Go for the DeepSeek Chat Completions API (with thinking mode enabled).
+
+Euler runs on a custom inline differential terminal UI (`internal/termui`) with native scrollback, native mouse selection and scrolling, a single `bash` tool (sync + background with automatic wake-up), cache-preserving mid-run steering, 4 switchable inner-chain views, post-turn auto-compaction, reusable `SKILL.md` skills, and full headless (`-p`) mode.
+
+```text
+ ████████  ██    ██  ██        ████████  ███████▄
+ ██        ██    ██  ██        ██        ██    ██
+ ██████    ██    ██  ██        ██████    ███████▀
+ ██        ██    ██  ██        ██        ██   ██▄
+ ████████  ▀██████▀  ████████  ████████  ██    ██
+```
+
+## Features
+
+- **Custom Inline TUI (`internal/termui`)** — No alt-screen, no mouse capture: native click-and-drag text selection and mouse-wheel scrolling work out of the box, with `CSI 2026` synchronized differential rendering and atomic `[pasted N lines]` chips for large pastes.
+- **4 Switchable Inner-Chain Views (`/views`)** — Instantly expand or collapse the current session transcript in place while always rendering final `Euler` answers as full terminal Markdown:
+  - `Enhanced` — Non-blocking background AI 1-line first-person status updates (`✦ ...`) every `N` steps (thinking `off`), persisted losslessly in session JSON.
+  - `minimalistic` — Collapses an entire inner chain into one live counter line (`⠋ Thought 2 times, Tool call 1 time · 7.2s, Currently Bash: (...)` → `▸ Thought 2 times, Tool call 1 time · 11.4s`).
+  - `default` — Tightly stacked 1-line thoughts (`○ Thought for 16.2s (...)`) and `bash` calls (`● Bash (...)` with green/red status dots).
+  - `expanded` — Full inline thinking blocks and `bash` tool outputs.
+- **Single Tool: `bash` (Foreground + Background)** — Supports optional `"background": true` to launch long-running commands in their own process group, display running jobs cleanly below the prompt bar, and automatically wake Euler once they complete.
+- **Cache-Preserving Steering** — Type and press `Enter` while Euler is running to redirect it cleanly at the next post-tool / post-answer boundary without interrupting in-flight thinking, output tokens, or running commands.
+- **Easy Onboarding (`/login` & `/logout`)** — Launch without any environment variables, run `/login`, paste your DeepSeek API key into a masked prompt (`0600` saved to `~/.euler/auth.json`), and verify live via `GET /models`.
+- **Auto-Compaction & `/context`** — Real DeepSeek SSE token & KV cache hit tracking, configurable soft threshold (`auto-compaction-context`, `500K` default) + `auto-compact` toggle, and an unconditional `>95%` model-window safety ceiling.
+- **Skills (`SKILL.md`)** — Progressive-disclosure skills loaded from `~/.euler/skills` and `.euler/skills` by default, with optional cross-harness import (`/settings import-skills true`) across `.agents`, Pi, Claude Code, Codex, OpenCode, and Antigravity.
+- **Interchangeable Sessions & Headless Mode (`-p`, `-s`)** — Sessions persist atomically to `~/.local/share/euler/sessions` and resume seamlessly across TUI (`/resume`, `-s`) and headless (`-p`) runs.
+
+## Quick Start
+
+### Prerequisites
+- Go `1.24+` (built & tested with Go `1.27`)
+- A DeepSeek API key from [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys)
+
+### Build & Run
+
+```bash
+git clone https://github.com/v1k22/euler.git
+cd euler
+go build -o euler .
+./euler
+```
+
+Inside Euler, run `/login` to paste and verify your DeepSeek API key (saved with `0600` permissions in `~/.euler/auth.json`). Alternatively, export `DEEPSEEK_API_KEY`:
+
+```bash
+export DEEPSEEK_API_KEY="sk-..."
+./euler
+```
+
+## CLI & Headless Mode
+
+```bash
+# Interactive TUI
+./euler
+./euler --model deepseek/deepseek-v4-pro --effort high
+./euler -s <session-id-or-prefix>
+
+# Headless mode (final answer on stdout; session ID & tool trace on stderr)
+./euler -p "summarize this repository"
+./euler --model deepseek/deepseek-flash -p "run go test and report failures"
+./euler -s <session-id> -p "follow-up question"
+echo "list go files" | ./euler -p -
+```
+
+| Flag | Alias | Description |
+| --- | --- | --- |
+| `--model <id>` | `-m` | Override model ID (`deepseek-flash` or `deepseek/deepseek-flash`). |
+| `--effort <lvl>` | `-e` | Override thinking effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `--prompt <text>` | `-p` | Run non-interactively (pass `-` to read prompt from `stdin`). |
+| `--session <id>` | `-s` | Resume a saved session by exact ID or unique prefix (TUI or headless). |
+
+## Slash Commands
+
+| Command | Alias | Description |
+| --- | --- | --- |
+| `/login [provider]` | — | Configure and verify provider API key (DeepSeek, saved to `~/.euler/auth.json`). |
+| `/logout [provider]` | — | Remove stored provider API key from `~/.euler/auth.json`. |
+| `/model [id [effort]]` | — | Searchable bottom model & thinking picker. |
+| `/effort [level]` | — | 6-stop thinking effort slider (`off`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `/views [mode]` | `/view` | 4-stop inner-chain view slider (`Enhanced`, `minimalistic`, `default`, `expanded`). |
+| `/skills [name [task]]` | `/skill` | List discovered skills or explicitly invoke a skill. |
+| `/context` | — | Show occupied vs total context window, KV cache hit rate, and token breakdown. |
+| `/settings [key val]` | — | Configure `auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`, `import-skills`. |
+| `/new` | — | Save the current session and start a clean new session. |
+| `/resume [id-prefix]` | — | Browse and resume a previous session. |
+| `/quit` | `/q`, `/exit` | Save active session and exit (`Ctrl+C` does not quit the TUI). |
+
+## Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DEEPSEEK_API_KEY` | — | DeepSeek API bearer token (fallback if not logged in via `/login`). |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | OpenAI-compatible DeepSeek API base URL. |
+| `EULER_MODEL` | `deepseek-flash` | Default model ID. |
+| `EULER_THINKING` | `high` | Default thinking effort (`off`..`max`). |
+| `EULER_AUTH_FILE` | `~/.euler/auth.json` | Override credential store path. |
+| `EULER_SKILLS_DIR` | `~/.euler/skills` | Override primary global skills directory. |
+| `EULER_SESSIONS_DIR` | `~/.local/share/euler/sessions` | Session JSON directory (also respects `$XDG_DATA_HOME`). |
+| `EULER_SETTINGS_FILE` | `~/.local/share/euler/settings.json` | Persistent settings file (also respects `$XDG_DATA_HOME`). |
+| `EULER_SYSTEM_PROMPT_FILE` | `prompt/system.md` | Override editable system prompt Markdown file. |
+| `EULER_COMPACT_PROMPT_FILE` | `prompt/compact.md` | Override editable auto-compaction prompt file. |
+| `EULER_ENHANCED_PROMPT_FILE` | `prompt/enhanced.md` | Override editable Enhanced-view summary prompt file. |
+
+## Project Layout
+
+```text
+euler/
+├── main.go                 # CLI flag parsing & TUI/headless entrypoint
+├── prompt/                 # Runtime-loaded editable Markdown prompts (system, compact, enhanced)
+├── doc/design.md           # Numbered architectural & design decisions log
+├── AGENTS.md               # Living architecture reference
+└── internal/
+    ├── agent/              # Agentic turn loop, steering, auto-compaction, Enhanced batch summarizer
+    ├── auth/               # Atomic 0600 credential store (~/.euler/auth.json) & env resolver
+    ├── bgjob/              # Process-group background bash manager & batched completion drain
+    ├── config/             # Environment config & runtime prompt file loader
+    ├── headless/           # Non-interactive (-p) runner
+    ├── llm/                # DeepSeek SSE streaming client (reasoning + tool_calls + usage)
+    ├── session/            # Atomic JSON-per-session persistence
+    ├── settings/           # Persistent user preferences
+    ├── skills/             # SKILL.md discovery, deduplication, & progressive-disclosure formatter
+    ├── termui/             # Custom inline differential TUI engine, key decoder, & text input
+    ├── tool/               # Single `bash` tool schema & foreground executor
+    └── tui/                # Euler TUI views, sliders, pickers, Markdown renderer, & commands
+```
+
+## Development & Testing
+
+```bash
+go vet ./...
+go test -count=1 ./...
+go build -o euler .
+```
+
+Opt-in live DeepSeek multi-turn end-to-end test:
+
+```bash
+EULER_LIVE_TEST=1 go test -v ./internal/agent -run TestLiveDeepSeekEndToEnd
+```

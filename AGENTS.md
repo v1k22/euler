@@ -62,10 +62,11 @@ echo "list go files" | ./euler -p -
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `DEEPSEEK_API_KEY` | Yes | — | DeepSeek API bearer token (loaded from environment / `~/.bashrc`). |
+| `DEEPSEEK_API_KEY` | No* | — | DeepSeek API bearer token (optional if configured via `/login` in `~/.euler/auth.json`; required for headless `-p` if not logged in). |
 | `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base URL for the OpenAI-compatible DeepSeek API. |
 | `EULER_MODEL` | No | `deepseek-flash` | Model ID to request (e.g., `deepseek-flash`, `deepseek-v4-pro`). Switchable at runtime via `/model`. |
 | `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
+| `EULER_AUTH_FILE` | No | `~/.euler/auth.json` | Optional path to override the `0600` JSON credential store written by `/login`. |
 | `EULER_SESSIONS_DIR` | No | `~/.local/share/euler/sessions` | Directory where JSON session files are persisted (also respects `$XDG_DATA_HOME/euler/sessions`). |
 | `EULER_SETTINGS_FILE` | No | `~/.local/share/euler/settings.json` | JSON file storing persistent `/settings` preferences (also respects `$XDG_DATA_HOME/euler/settings.json`). |
 | `EULER_SKILLS_DIR` | No | `~/.euler/skills` | Optional path to override Euler's primary global skills directory. |
@@ -77,6 +78,7 @@ echo "list go files" | ./euler -p -
 
 ```text
 /root/workspace/euler/
+├── README.md                  # Public project overview, quick start, CLI, & slash commands
 ├── AGENTS.md                  # Single point of entrypoint & living architecture doc
 ├── doc/
 │   └── design.md              # Numbered architectural & design decisions log
@@ -88,6 +90,9 @@ echo "list go files" | ./euler -p -
 ├── main.go                    # Entrypoint: parses CLI flags, loads config/store, runs headless or termui TUI
 ├── main_test.go               # Unit tests for CLI flag parsing
 └── internal/
+    ├── auth/
+    │   ├── store.go           # Atomic 0600 JSON credential store (~/.euler/auth.json) & env fallback resolver
+    │   └── store_test.go      # Unit tests for credential save, 0600 perms, masking, env fallback, & delete
     ├── config/
     │   ├── config.go          # Env config loader & runtime prompt/system.md loader
     │   └── config_test.go     # Unit tests for prompt/system.md and env override loading
@@ -112,7 +117,7 @@ echo "list go files" | ./euler -p -
     │   ├── store.go           # Atomic JSON-per-session persistence (save, load, prefix match, list)
     │   └── store_test.go      # Unit tests for session store persistence and sorting
     ├── settings/
-    │   ├── settings.go        # Atomic JSON user settings (`auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`)
+    │   ├── settings.go        # Atomic JSON user settings (`auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`, `import-skills`)
     │   └── settings_test.go   # Unit tests for settings defaults, save/load, view mode, enhanced settings, and parsing
     ├── skills/
     │   ├── skills.go          # Multi-harness SKILL.md discovery (~/.euler/skills + .agents/pi/claude/codex/opencode/antigravity), deduplication, & progressive-disclosure prompt formatter
@@ -131,6 +136,7 @@ echo "list go files" | ./euler -p -
         ├── markdown.go        # Cached Glamour Markdown renderer (compact theme + blue inline code + live fence closing)
         ├── render_blocks.go   # Transcript block formatting for live preview and scrollback commit
         ├── commands.go        # Unified slash-command registry, alias matching, and live auto-suggest list
+        ├── login_ui.go        # Bottom borderless /login & /logout flow (provider selector + masked API key + live verify)
         ├── model_picker.go    # Bottom borderless searchable /model picker (max 5 visible, scrolling, effort toggle)
         ├── slider.go          # Shared horizontal multi-stop interactive slider widget (used by /effort and /views)
         ├── effort_picker.go   # Bottom interactive /effort 6-stop slider (off..max, red for xhigh/max)
@@ -138,7 +144,7 @@ echo "list go files" | ./euler -p -
         ├── enhanced_ui.go     # Enhanced view background batch dispatcher, ordered ✦ flush, and final-answer queueing
         ├── skills_ui.go       # /skills list & explicit /skills <name> [task] invocation
         ├── context_ui.go      # /context occupied vs total progress bar, KV cache hit rate, & token breakdown
-        ├── settings_picker.go # Bottom extensible /settings panel (`auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`)
+        ├── settings_picker.go # Bottom extensible /settings panel (`auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`, `import-skills`)
         ├── session_ui.go      # Session auto-save, bottom borderless /resume picker, and scrollback restoration
         ├── app.go             # Euler TUI controller (uiMode state machine, live streaming + scrollback commits)
         └── app_test.go        # View, scrollback commit, /model, /effort, /views, /resume, /q, auto-suggest, and Markdown tests
@@ -155,10 +161,12 @@ Stored in `prompt/system.md`, `prompt/compact.md`, and `prompt/enhanced.md` and 
 
 ### Skills (`internal/skills`)
 Euler supports reusable `SKILL.md` skills (`agentskills.io` progressive-disclosure format) in both interactive TUI and headless (`-p`) modes:
-- **Primary Euler directories:** `.euler/skills` (project) and `~/.euler/skills` (global, overridable via `EULER_SKILLS_DIR`).
-- **Cross-harness discovery (deduplicated at startup):** Automatically merges skills from all standard harness paths in priority order (project walking up to `.git` root first, then global):
-  - Project: `.euler/skills`, `.agents/skills`, `.pi/skills`, `.claude/skills`, `.opencode/skills`, `.codex/skills`
-  - Global: `~/.euler/skills`, `~/.agents/skills`, `~/.pi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`
+- **Primary Euler directories (always scanned):** `.euler/skills` (project, walking up to `.git` root) and `~/.euler/skills` (global, overridable via `EULER_SKILLS_DIR`).
+- **Cross-harness import (`/settings import-skills`, default `false`):**
+  - By default (`import-skills=false`), Euler loads skills **only** from `.euler/skills` and `~/.euler/skills`.
+  - When enabled (`/settings import-skills true`), Euler also discovers and merges skills from all other harnesses in priority order (project first, then global) and reloads them immediately in the TUI:
+    - Project: `.euler/skills`, `.agents/skills`, `.pi/skills`, `.claude/skills`, `.opencode/skills`, `.codex/skills`
+    - Global: `~/.euler/skills`, `~/.agents/skills`, `~/.pi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`
 - Deduplicates by resolved symlink real path and canonical skill name (highest-priority source wins), sorts alphabetically for stable KV caching, and injects only `<available_skills>` metadata (name, description, location) into the system prompt so Euler reads full `SKILL.md` instructions via `bash` on demand.
 - Inspect or explicitly invoke skills via `/skills` (alias `/skill`) and `/skills <name> [task]`.
 
@@ -210,7 +218,7 @@ A single Euler session is an append-only **chain**:
 Built on Euler's custom inline differential engine (`internal/termui`) with `lipgloss` for adaptive styling and `glamour` for terminal Markdown:
 - **Native Scrollback & Selection:** Runs inline (no alt-screen, no mouse capture), so both native click-and-drag text selection and native mouse-wheel/trackpad scrolling work out of the box. Completed turn blocks flush permanently into native scrollback; only the active streaming block and bottom chrome live in the synchronized (`CSI 2026`) differential view.
 - **Startup Banner & Footer:** Prints Euler's 8-bit pixel-art `EULER` wordmark and active session metadata once on every new session (naturally scrolling off screen as context grows) and keeps active status, model, and thinking effort (`ready · deepseek-flash · thinking: high`) in the bottom footer (with `xhigh`/`max` highlighted in red).
-- **Prompt Bar & Live Steering:** Two full-width horizontal bars (`─`) framing the user input line (with readline shortcuts `Ctrl+A`/`E`/`W`/`U`/`K`, `Alt+←`/`→`, and bracketed paste). The prompt bar stays live and editable during active turns so pressing `Enter` submits a steering message (shown as `↳ steering: ...` until delivered at the next post-tool / post-answer boundary in the chain).
+- **Prompt Bar & Live Steering:** Two full-width horizontal bars (`─`) framing the user input line (with readline shortcuts `Ctrl+A`/`E`/`W`/`U`/`K`, `Alt+←`/`→`, bracketed paste up to 1MB, and automatic atomic `[pasted N lines]` / `[pasted N chars]` collapsing for multi-line or long pastes — keeping the prompt bar and blue `❯` scrollback line compact while sending the exact verbatim multi-line text to the model). The prompt bar stays live and editable during active turns so pressing `Enter` submits a steering message (shown as `↳ steering: ...` until delivered at the next post-tool / post-answer boundary in the chain).
 - **Background Commands Strip:** While any `bash` job with `background: true` is running, active background commands appear directly below the prompt's bottom horizontal bar (`─`) with **1 trimmed line per job** (`⠋ bg-1 · 3s · <command>...`), closed by a single matching horizontal bar (`─`) right above the footer (`─ / input / ─ / bg-1 \n bg-2 / ─ / footer`), disappearing automatically once all jobs finish and wake Euler.
 - **User Prompts:** Styled in blue (`#60A5FA` dark / `#1D4ED8` light) both while typing and in scrollback, with a horizontal divider (`─`) separating each new user prompt from the preceding `[user, assistant]` pair.
 - **Live Turn Blocks & Inner-Chain Views (`/views`):**
@@ -222,6 +230,8 @@ Built on Euler's custom inline differential engine (`internal/termui`) with `lip
     - `Enhanced`: AI-narrated 1-line first-person status updates (`✦ <summary>`). Applies to turns started while `Enhanced` is active (earlier turns without saved summaries fall back cleanly to `default`). Every `N` inner-chain steps (default `5`, configurable via `/settings enhanced-steps`), Euler fires a non-blocking background LLM call on `enhanced-model` (default `deepseek-flash`, configurable via `/settings enhanced-model`) with **thinking off** (`prompt/enhanced.md`) using the user's prompt + batch steps + prior updates. While steps run, shows the live minimalistic spinner line beneath committed `✦` lines; if the final answer arrives before a full batch finishes, Euler queues the final answer (`Summarizing...`), flushes all `✦` summaries in strict order, and then prints the final `Euler` answer. Summaries persist inline in session JSON (`enhanced_summary` blocks) alongside all raw steps, so `/resume` restores them with zero redundant API calls and switching to `default`/`minimalistic`/`expanded` stays 100% lossless.
 - **Slash Commands & Bottom Panels (all borderless below the bottom horizontal bar):**
   - Typing `/` opens a borderless auto-suggest list directly below the bottom horizontal prompt bar filtered by prefix and aliases (`↑`/`↓` to navigate, `Tab` to autocomplete, `Enter` to complete & run, `Esc` to dismiss).
+  - `/login` (and `/login deepseek`): Opens a borderless bottom provider login picker (showing `✓ auth.json`, `✓ env: DEEPSEEK_API_KEY`, or `• not configured`), then prompts for the API key with masked input (`••••`), saves it atomically (`0600`) to `~/.euler/auth.json`, and verifies it live via `GET /models`. Euler can start without `DEEPSEEK_API_KEY` exported so new users can authenticate right inside the TUI; stored credentials also work in headless `-p` mode.
+  - `/logout` (and `/logout deepseek`): Removes the stored provider API key from `~/.euler/auth.json` (reverting to `DEEPSEEK_API_KEY` env fallback if set).
   - `/model`: Opens a searchable borderless model & thinking-effort picker directly below the bottom horizontal bar showing up to 5 models at a time (type to filter by ID/name, `↑`/`↓` to browse/scroll through all models, `Tab` or `←`/`→` when search is empty to switch thinking level, `Enter` to confirm, `Esc` to cancel).
   - `/model <id> [effort]`: Shorthand to switch model (and optionally thinking effort) directly.
   - `/effort`: Opens a bottom interactive 6-stop slider (`off`, `low`, `medium`, `high`, `xhigh`, `max`) directly below the bottom horizontal bar with per-level descriptions, `(current)` marker, and red highlight on `xhigh`/`max` (`←`/`→` to slide, `Enter` to select, `Esc` to go back).
@@ -230,8 +240,8 @@ Built on Euler's custom inline differential engine (`internal/termui`) with `lip
   - `/views <mode>` (or `/view <mode>`): Shorthand to switch inner-chain display view directly.
   - `/skills` (alias `/skill`): Lists all deduplicated skills loaded from `~/.euler/skills` and other harnesses with their origin badge; `/skills <name> [task]` explicitly loads and runs a skill.
   - `/context`: Prints current context occupancy vs total model context window (color-coded progress bar, `%`, used/total/free tokens, DeepSeek KV cache hit rate, per-category breakdown across system/summary/user/thinking/assistant/tools, and active compaction thresholds including the dynamic `>95%` hard limit).
-  - `/settings`: Opens an extensible bottom borderless settings menu directly below the bottom horizontal bar (`↑`/`↓` option, `←`/`→` or `Tab` value, `Enter` save, `Esc` cancel). Currently includes `auto-compact` (`true`/`false`, default `true`), `auto-compaction-context` (`500K` default; presets `100K`, `200K`, `300K`, `500K`, `750K`, `900K`), `enhanced-steps` (`5` default; presets `3`, `5`, `8`, `10`, `15`), and `enhanced-model` (`deepseek-flash` default; cycles available models).
-  - `/settings <option> <value>`: Shorthands for `auto-compact <true|false>`, `auto-compaction-context <value>`, `enhanced-steps <1..50>`, and `enhanced-model <model-id>`.
+  - `/settings`: Opens an extensible bottom borderless settings menu directly below the bottom horizontal bar (`↑`/`↓` option, `←`/`→` or `Tab` value, `Enter` save, `Esc` cancel). Currently includes `auto-compact` (`true`/`false`, default `true`), `auto-compaction-context` (`500K` default; presets `100K`, `200K`, `300K`, `500K`, `750K`, `900K`), `enhanced-steps` (`5` default; presets `3`, `5`, `8`, `10`, `15`), `enhanced-model` (`deepseek-flash` default; cycles available models), and `import-skills` (`true`/`false`, default `false` = `~/.euler/skills` only).
+  - `/settings <option> <value>`: Shorthands for `auto-compact <true|false>`, `auto-compaction-context <value>`, `enhanced-steps <1..50>`, `enhanced-model <model-id>`, and `import-skills <true|false>`.
   - `/new`: Saves the current session (if non-empty), resets the agent chain and transcript, clears screen/scrollback, and prints Euler's startup wordmark for a fresh session while preserving active model, thinking effort, view mode, and settings.
   - `/resume`: Opens a bottom borderless session picker (`↑`/`↓` or `j`/`k` to browse saved sessions sorted newest-first, `Enter` to resume and flush restored transcript to native scrollback, `Esc` to cancel).
   - `/resume <id-prefix>`: Shorthand to resume a saved session directly by ID or unambiguous prefix.
@@ -241,7 +251,7 @@ Built on Euler's custom inline differential engine (`internal/termui`) with `lip
   - `Up` / `Down`: Navigate prompt history (or picker/suggestion selection when open)
   - Native mouse wheel / trackpad / terminal scrollbar: Scroll conversation history freely
   - Native click-and-drag: Select & copy any text directly
-  - `Esc`: Cancel an in-progress turn/compaction or close `/model` / `/effort` / `/views` / `/settings` / `/resume` / `/` panel
+  - `Esc`: Cancel an in-progress turn/compaction or close `/login` / `/model` / `/effort` / `/views` / `/settings` / `/resume` / `/` panel
   - `/q` (or `/quit`, `/exit`): Save active session and exit (`Ctrl+C` does not quit the TUI)
 
 ## Testing

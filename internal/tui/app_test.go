@@ -13,6 +13,7 @@ import (
 	xansi "github.com/charmbracelet/x/ansi"
 
 	"euler/internal/agent"
+	"euler/internal/auth"
 	"euler/internal/bgjob"
 	"euler/internal/llm"
 	"euler/internal/session"
@@ -198,7 +199,7 @@ func TestCtrlCDoesNotQuit(t *testing.T) {
 	ctx := termui.NewTestContext(80, 24)
 	app.OnResize(80, 24, ctx)
 
-	for _, mode := range []uiMode{modePrompt, modeModelPicker, modeEffortPicker, modeViewPicker, modeSettingsPicker, modeSessionPicker} {
+	for _, mode := range []uiMode{modePrompt, modeLoginPicker, modeModelPicker, modeEffortPicker, modeViewPicker, modeSettingsPicker, modeSessionPicker} {
 		app.mode = mode
 		app.OnKey(termui.KeyEvent{Type: termui.KeyCtrlC}, ctx)
 		if ctx.Quitting() {
@@ -232,6 +233,17 @@ func TestMarkdownRenderingAndFenceClosing(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected rendered markdown to contain %q, got:\n%s", want, out)
 		}
+	}
+
+	// Tables containing user@host SSH targets (parsed as autolinks by goldmark) must render
+	// inline inside table cells rather than empty cells + [1]: footnotes below the table.
+	tblMD := "| System | Host | Status |\n|---|---|---|\n| arrow-lake | bhavik@10.227.90.174 | ok |\n"
+	tblOut := xansi.Strip(r.Render(tblMD, 90, false))
+	if !strings.Contains(tblOut, "bhavik@10.227.90.174") {
+		t.Errorf("expected table cell to contain bhavik@10.227.90.174 inline, got:\n%s", tblOut)
+	}
+	if strings.Contains(tblOut, "[1]:") {
+		t.Errorf("expected no [1]: footnote extraction for inline table host, got:\n%s", tblOut)
 	}
 }
 
@@ -370,7 +382,7 @@ func TestSlashCommandAutoSuggest(t *testing.T) {
 	typeText(app, ctx, "/")
 
 	view := xansi.Strip(app.View())
-	for _, want := range []string{"❯ /model", "/effort", "/views (/view)", "/skills (/skill)", "/context", "/settings", "/new", "/resume", "/quit (/q, /exit)"} {
+	for _, want := range []string{"❯ /login", "/logout", "/model", "/effort", "/views (/view)", "/skills (/skill)", "/context", "/settings", "/new", "/resume", "/quit (/q, /exit)"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expected slash suggestions to contain %q\nview:\n%s", want, view)
 		}
@@ -679,7 +691,7 @@ func TestSettingsCommandAndCompactedLine(t *testing.T) {
 		t.Fatal("expected /settings to open settings picker")
 	}
 	view := xansi.Strip(app.View())
-	for _, want := range []string{"auto-compact", "[true]", "auto-compaction-context", "[500K]", "enhanced-steps", "[5]", "enhanced-model", "[deepseek-flash]"} {
+	for _, want := range []string{"auto-compact", "[true]", "auto-compaction-context", "[500K]", "enhanced-steps", "[5]", "enhanced-model", "[deepseek-flash]", "import-skills", "[false]"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expected settings picker to contain %q\nview:\n%s", want, view)
 		}
@@ -707,6 +719,16 @@ func TestSettingsCommandAndCompactedLine(t *testing.T) {
 	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
 	if !ag.AutoCompactEnabled() {
 		t.Fatal("expected AutoCompactEnabled=true after /settings auto-compact true")
+	}
+
+	// Shorthand /settings import-skills true updates setting and persists.
+	app.input.SetValue("/settings import-skills true")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if !app.userSettings.ImportSkills {
+		t.Fatal("expected ImportSkills=true after /settings import-skills true")
+	}
+	if persisted, err := settingsStore.Load(); err != nil || !persisted.ImportSkills {
+		t.Fatalf("expected persisted ImportSkills=true, got (%+v, %v)", persisted, err)
 	}
 
 	// Compaction completion renders strictly the single line "-------- compacted -------".
@@ -1142,7 +1164,9 @@ func TestEnhancedViewBatchingQueueingPersistenceAndFallback(t *testing.T) {
 		t.Fatalf("expected no individual inner-chain commits in Enhanced mode, got %v", got)
 	}
 
-	// Steps 4, 5 (< batch size 3), then Final Answer arrives -> must queue final answer & dispatch batch #1!
+	// Steps 4, 5 (< batch size 3), then Final Answer starts streaming while batch #0 finishes mid-stream!
+	// Batch #0 finishing while answerEnded==false MUST NOT prematurely release holdingAnswer before
+	// leftover steps 4 & 5 are dispatched and summarized on AnswerEnd!
 	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallStart, ToolName: "bash", Command: "python -c 'import torch'"}}, ctx)
 	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallEnd, ToolName: "bash", Command: "python -c 'import torch'", Output: "True", ExitCode: 0, Duration: time.Second}}, ctx)
 	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 3}}, ctx)
@@ -1150,42 +1174,51 @@ func TestEnhancedViewBatchingQueueingPersistenceAndFallback(t *testing.T) {
 	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 3, Duration: time.Second}}, ctx)
 
 	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerStart, Iteration: 3}}, ctx)
-	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 3, Text: "PyTorch is ready."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 3, Text: "PyTorch is "}}, ctx)
+
+	// Deliver batch #0 WHILE the final answer is still streaming (exact race condition from live test!).
+	app.OnEvent(ev0, ctx)
+	if !app.enhanced.holdingAnswer {
+		t.Fatal("expected holdingAnswer to remain true when batch #0 finishes mid-stream before AnswerEnd")
+	}
+	midStreamChunks := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(midStreamChunks, "✦ I have installed pytorch version 2.15.0+xpu") {
+		t.Fatalf("expected batch #0 summary committed cleanly during stream, got:\n%s", midStreamChunks)
+	}
+	if strings.Contains(midStreamChunks, "PyTorch is") {
+		t.Fatalf("expected final answer NOT to leak before AnswerEnd + leftover batch #1, got:\n%s", midStreamChunks)
+	}
+
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 3, Text: "ready."}}, ctx)
 	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerEnd, Iteration: 3}}, ctx)
 	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventTurnDone}}, ctx)
 
 	if !app.busy || !app.enhanced.holdingAnswer {
-		t.Fatalf("expected final answer to be queued while Enhanced summaries complete (busy=%v holding=%v)", app.busy, app.enhanced != nil && app.enhanced.holdingAnswer)
+		t.Fatalf("expected final answer to stay queued while leftover batch #1 completes (busy=%v holding=%v)", app.busy, app.enhanced != nil && app.enhanced.holdingAnswer)
 	}
 	if liveWait := xansi.Strip(app.View()); !strings.Contains(liveWait, "Summarizing...") {
 		t.Fatalf("expected live view to show Summarizing..., got:\n%s", liveWait)
 	}
 	if got := ctx.DrainCommitted(); len(got) != 0 {
-		t.Fatalf("expected final answer NOT committed before summaries complete, got %v", got)
+		t.Fatalf("expected final answer NOT committed before batch #1 completes, got %v", got)
 	}
 
 	ev1, ok := ctx.WaitEvent(3 * time.Second)
 	if !ok {
 		t.Fatal("timed out waiting for Enhanced batch #1 summary event")
 	}
-
-	// Deliver batch #1 BEFORE batch #0 to prove strict sequential ordering!
 	app.OnEvent(ev1, ctx)
-	if got := ctx.DrainCommitted(); len(got) != 0 {
-		t.Fatalf("expected out-of-order batch #1 to wait for batch #0, got %v", got)
-	}
-	app.OnEvent(ev0, ctx)
 
 	if app.busy {
 		t.Fatal("expected turn to finish once all Enhanced summaries completed")
 	}
 	committedChunks := ctx.DrainCommitted()
-	joined := xansi.Strip(strings.Join(committedChunks, "\n"))
+	joined := midStreamChunks + "\n" + xansi.Strip(strings.Join(committedChunks, "\n"))
 	idx1 := strings.Index(joined, "✦ I have installed pytorch version 2.15.0+xpu")
 	idx2 := strings.Index(joined, "✦ Verified GPU availability with torch.xpu")
 	idxAns := strings.Index(joined, "PyTorch is ready.")
 	if !(idx1 >= 0 && idx2 > idx1 && idxAns > idx2) {
-		t.Fatalf("expected ordered summaries followed by queued final answer\ncommitted:\n%s", joined)
+		t.Fatalf("expected ALL ✦ summaries strictly BEFORE the final answer\ncommitted:\n%s", joined)
 	}
 
 	// Part D: Session persistence & /resume restores saved ✦ summaries with ZERO extra API calls!
@@ -1321,12 +1354,109 @@ func TestSkillsCommandAndStartupBannerCount(t *testing.T) {
 		t.Fatalf("expected startup banner to display '2 skills'\nbanner:\n%s", banner)
 	}
 
+	app.userSettings.ImportSkills = true
 	app.input.SetValue("/skills")
 	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
 	out := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
-	for _, want := range []string{"Skills · 2 loaded (deduplicated)", "artifacts", "[pi]", "deploy", "[euler]", "~/.euler/skills"} {
+	for _, want := range []string{"Skills · 2 loaded (all harnesses, deduplicated)", "artifacts", "[pi]", "deploy", "[euler]", "~/.euler/skills"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected /skills output to contain %q\nout:\n%s", want, out)
 		}
+	}
+}
+
+func TestLoginAndLogoutFlowWithDeepSeekAPIKey(t *testing.T) {
+	t.Setenv("DEEPSEEK_API_KEY", "")
+
+	var sawAuthHeader atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuthHeader.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"deepseek-flash","name":"DeepSeek Flash","context_window":1048576},{"id":"deepseek-v4-pro","name":"DeepSeek Pro","context_window":1048576}]}`)
+	}))
+	defer srv.Close()
+
+	authStore, err := auth.NewStore(filepath.Join(t.TempDir(), "auth.json"))
+	if err != nil {
+		t.Fatalf("auth.NewStore: %v", err)
+	}
+
+	// Start Euler with NO API key configured.
+	ag := agent.New(llm.NewClient(srv.URL, "", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	app.SetAuthStore(authStore)
+	ctx := termui.NewTestContext(100, 24)
+	app.Init(ctx)
+
+	banner := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(banner, "run /login") {
+		t.Fatalf("expected unauthenticated startup banner to mention /login\nbanner:\n%s", banner)
+	}
+	if view := xansi.Strip(app.View()); !strings.Contains(view, "not logged in") {
+		t.Fatalf("expected footer to show 'not logged in'\nview:\n%s", view)
+	}
+
+	// Attempting a prompt before /login produces a helpful error without crashing.
+	app.input.SetValue("hello")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	errOut := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(errOut, "run /login") {
+		t.Fatalf("expected /login prompt error before login, got:\n%s", errOut)
+	}
+
+	// Open /login -> provider selector shows DeepSeek not configured.
+	app.input.SetValue("/login")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modeLoginPicker || app.loginStep != loginStepProvider {
+		t.Fatalf("expected modeLoginPicker provider step, got mode=%v step=%v", app.mode, app.loginStep)
+	}
+	provView := xansi.Strip(app.View())
+	for _, want := range []string{"Select provider to configure:", "DeepSeek", "not configured"} {
+		if !strings.Contains(provView, want) {
+			t.Errorf("expected login provider view to contain %q\nview:\n%s", want, provView)
+		}
+	}
+
+	// Press Enter to select DeepSeek -> paste key -> View must mask the key!
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.loginStep != loginStepAPIKey {
+		t.Fatal("expected Enter on DeepSeek to advance to API key step")
+	}
+	app.OnKey(termui.KeyEvent{Type: termui.KeyPaste, Text: "sk-live-deepseek-9876"}, ctx)
+	keyView := xansi.Strip(app.View())
+	if strings.Contains(keyView, "sk-live-deepseek-9876") || !strings.Contains(keyView, "••••") {
+		t.Fatalf("expected API key to be masked in View()\nview:\n%s", keyView)
+	}
+
+	// Press Enter -> saves to auth.json, sets live client key, and verifies asynchronously via GET /models.
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modePrompt || !ag.HasAPIKey() {
+		t.Fatalf("expected prompt mode with active API key, got mode=%v hasKey=%v", app.mode, ag.HasAPIKey())
+	}
+	if key, src := authStore.ResolveAPIKey(auth.ProviderDeepSeek, "DEEPSEEK_API_KEY"); key != "sk-live-deepseek-9876" || src != "auth.json" {
+		t.Fatalf("authStore resolve = (%q, %q)", key, src)
+	}
+
+	ev, ok := ctx.WaitEvent(3 * time.Second)
+	if !ok {
+		t.Fatal("timed out waiting for loginVerifiedMsg")
+	}
+	app.OnEvent(ev, ctx)
+	if gotAuth, _ := sawAuthHeader.Load().(string); gotAuth != "Bearer sk-live-deepseek-9876" {
+		t.Fatalf("Authorization header = %q, want Bearer sk-live-deepseek-9876", gotAuth)
+	}
+	verifiedOut := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(verifiedOut, "Saved DeepSeek API key (sk-••••9876)") || !strings.Contains(verifiedOut, "Verified DeepSeek login (2 models available)") {
+		t.Fatalf("expected save + verification notices\ncommitted:\n%s", verifiedOut)
+	}
+
+	// /logout removes stored key and clears agent API key.
+	app.input.SetValue("/logout")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if ag.HasAPIKey() {
+		t.Fatal("expected agent API key cleared after /logout")
+	}
+	if key, _ := authStore.ResolveAPIKey(auth.ProviderDeepSeek, "DEEPSEEK_API_KEY"); key != "" {
+		t.Fatalf("expected auth.json cleared after /logout, got %q", key)
 	}
 }

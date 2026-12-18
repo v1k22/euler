@@ -44,9 +44,14 @@ type Settings struct {
 	// EnhancedModel is the model ID used for background non-thinking Enhanced summary
 	// calls (default "deepseek-flash").
 	EnhancedModel string `json:"enhanced_model,omitempty"`
+
+	// ImportSkills controls whether Euler imports skills from other harnesses
+	// (.agents, Pi, Claude Code, Codex, OpenCode, Antigravity) in addition to
+	// ~/.euler/skills and .euler/skills (default false: Euler paths only).
+	ImportSkills bool `json:"import_skills"`
 }
 
-// Default returns Euler's default settings (auto-compact: true, 500K, view: default, enhanced: 5 steps / deepseek-flash).
+// Default returns Euler's default settings (auto-compact: true, 500K, view: default, enhanced: 5 steps / deepseek-flash, import-skills: false).
 func Default() Settings {
 	return Settings{
 		AutoCompact:       true,
@@ -54,6 +59,7 @@ func Default() Settings {
 		ViewMode:          DefaultViewMode,
 		EnhancedSteps:     DefaultEnhancedSteps,
 		EnhancedModel:     DefaultEnhancedModel,
+		ImportSkills:      false,
 	}
 }
 
@@ -148,6 +154,7 @@ func (s *Store) Load() (Settings, error) {
 		ViewMode          *string `json:"view_mode"`
 		EnhancedSteps     *int    `json:"enhanced_steps"`
 		EnhancedModel     *string `json:"enhanced_model"`
+		ImportSkills      *bool   `json:"import_skills"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfg, fmt.Errorf("decode settings: %w", err)
@@ -176,6 +183,9 @@ func (s *Store) Load() (Settings, error) {
 	}
 	if raw.EnhancedModel != nil && strings.TrimSpace(*raw.EnhancedModel) != "" {
 		cfg.EnhancedModel = strings.TrimSpace(*raw.EnhancedModel)
+	}
+	if raw.ImportSkills != nil {
+		cfg.ImportSkills = *raw.ImportSkills
 	}
 	return cfg, nil
 }

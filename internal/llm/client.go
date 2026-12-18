@@ -58,10 +58,29 @@ func NewClient(baseURL, apiKey, model, thinkingEffort string) *Client {
 	return &Client{
 		httpClient:     &http.Client{},
 		baseURL:        strings.TrimRight(baseURL, "/"),
-		apiKey:         apiKey,
+		apiKey:         strings.TrimSpace(apiKey),
 		model:          NormalizeModelID(model),
 		thinkingEffort: NormalizeEffort(thinkingEffort),
 	}
+}
+
+// APIKey returns the currently configured API bearer token.
+func (c *Client) APIKey() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.apiKey
+}
+
+// HasAPIKey reports whether a non-empty API key is currently configured.
+func (c *Client) HasAPIKey() bool {
+	return c.APIKey() != ""
+}
+
+// SetAPIKey updates the API bearer token used for subsequent requests.
+func (c *Client) SetAPIKey(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.apiKey = strings.TrimSpace(key)
 }
 
 // Model returns the currently selected model ID.
@@ -118,12 +137,16 @@ func DefaultModels() []ModelInfo {
 
 // ListModels fetches available models from GET /models.
 func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
+	apiKey := c.APIKey()
+	if apiKey == "" {
+		return nil, fmt.Errorf("no DeepSeek API key configured — run /login or set DEEPSEEK_API_KEY")
+	}
 	url := c.baseURL + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create models request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -203,12 +226,17 @@ func (c *Client) StreamChatWithOptions(
 		return Message{}, "", fmt.Errorf("marshal chat request: %w", err)
 	}
 
+	apiKey := c.APIKey()
+	if apiKey == "" {
+		return Message{}, "", fmt.Errorf("no DeepSeek API key configured — run /login or set DEEPSEEK_API_KEY")
+	}
+
 	url := c.baseURL + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return Message{}, "", fmt.Errorf("create http request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 

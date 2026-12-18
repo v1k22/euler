@@ -45,4 +45,51 @@ func TestTextInputEditingAndPaste(t *testing.T) {
 	if !strings.Contains(ti.View(), "ype here...") {
 		t.Fatalf("expected placeholder in view, got %q", ti.View())
 	}
+
+	// EchoMask hides characters in View() while preserving underlying Value().
+	ti.EchoMask = '•'
+	ti.HandleKey(KeyEvent{Type: KeyPaste, Text: "sk-secret-1234"})
+	if ti.Value() != "sk-secret-1234" {
+		t.Fatalf("masked Value() = %q, want sk-secret-1234", ti.Value())
+	}
+	view := ti.View()
+	if strings.Contains(view, "sk-secret") || !strings.Contains(view, "••••") {
+		t.Fatalf("expected masked bullets in View(), got %q", view)
+	}
+}
+
+func TestTextInputCollapsedLargePasteAtomicEditingAndExpansion(t *testing.T) {
+	ti := NewTextInput()
+	ti.Width = 60
+	ti.CollapseLargePastes = true
+
+	// Short single-line paste stays inline.
+	ti.HandleKey(KeyEvent{Type: KeyPaste, Text: "analyze: "})
+	if ti.Value() != "analyze: " || ti.ExpandedValue() != "analyze: " {
+		t.Fatalf("short paste got Value=%q Expanded=%q", ti.Value(), ti.ExpandedValue())
+	}
+
+	// Big 449-line paste collapses into an atomic "[pasted 449 lines]" chip while preserving full content.
+	var lines []string
+	for i := 1; i <= 449; i++ {
+		lines = append(lines, "log line content")
+	}
+	big := strings.Join(lines, "\n") + "\n"
+	ti.HandleKey(KeyEvent{Type: KeyPaste, Text: big})
+
+	if got := ti.Value(); got != "analyze: [pasted 449 lines]" {
+		t.Fatalf("Display Value = %q, want %q", got, "analyze: [pasted 449 lines]")
+	}
+	if !strings.Contains(ti.View(), "[pasted 449 lines]") {
+		t.Fatalf("expected View() to render [pasted 449 lines], got %q", ti.View())
+	}
+	if got := ti.ExpandedValue(); got != "analyze: "+big {
+		t.Fatalf("ExpandedValue did not preserve full 449-line paste (len=%d want=%d)", len(got), len("analyze: "+big))
+	}
+
+	// Single Backspace deletes the entire "[pasted 449 lines]" chip atomically.
+	ti.HandleKey(KeyEvent{Type: KeyBackspace})
+	if ti.Value() != "analyze: " || ti.ExpandedValue() != "analyze: " {
+		t.Fatalf("expected single Backspace to delete entire paste chip, got Value=%q Expanded=%q", ti.Value(), ti.ExpandedValue())
+	}
 }

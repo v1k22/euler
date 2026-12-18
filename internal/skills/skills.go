@@ -26,13 +26,16 @@ type Skill struct {
 	DisableModelInvocation bool
 }
 
-// DefaultRoots returns all skill discovery directories in priority order (highest first):
-//  1. Project-local directories walking up from cwd to the git repo root:
-//     .euler/skills, .agents/skills, .pi/skills, .claude/skills, .opencode/skills, .codex/skills
-//  2. Global user directories:
-//     ~/.euler/skills (or eulerSkillsOverride), ~/.agents/skills, ~/.pi/agent/skills,
-//     ~/.claude/skills, ~/.codex/skills, ~/.config/opencode/skills, ~/.gemini/config/skills
-func DefaultRoots(cwd, homeDir, eulerSkillsOverride string) []Root {
+// DefaultRoots returns skill discovery directories in priority order (highest first).
+// When importAll is false (Euler's default), only Euler's own paths are scanned:
+//   - Project: .euler/skills (walking up from cwd to the git repo root)
+//   - Global:  ~/.euler/skills (or eulerSkillsOverride)
+//
+// When importAll is true, all other harness paths are also scanned and deduplicated:
+//   - Project: .agents/skills, .pi/skills, .claude/skills, .opencode/skills, .codex/skills
+//   - Global:  ~/.agents/skills, ~/.pi/agent/skills, ~/.claude/skills, ~/.codex/skills,
+//     ~/.config/opencode/skills, ~/.gemini/config/skills
+func DefaultRoots(cwd, homeDir, eulerSkillsOverride string, importAll bool) []Root {
 	var roots []Root
 
 	// 1. Project-local skill roots (walk from cwd up to git repo root).
@@ -41,11 +44,15 @@ func DefaultRoots(cwd, homeDir, eulerSkillsOverride string) []Root {
 		source string
 	}{
 		{filepath.Join(".euler", "skills"), "euler (project)"},
-		{filepath.Join(".agents", "skills"), "agents (project)"},
-		{filepath.Join(".pi", "skills"), "pi (project)"},
-		{filepath.Join(".claude", "skills"), "claude (project)"},
-		{filepath.Join(".opencode", "skills"), "opencode (project)"},
-		{filepath.Join(".codex", "skills"), "codex (project)"},
+	}
+	if importAll {
+		projectSubdirs = append(projectSubdirs,
+			struct{ rel, source string }{filepath.Join(".agents", "skills"), "agents (project)"},
+			struct{ rel, source string }{filepath.Join(".pi", "skills"), "pi (project)"},
+			struct{ rel, source string }{filepath.Join(".claude", "skills"), "claude (project)"},
+			struct{ rel, source string }{filepath.Join(".opencode", "skills"), "opencode (project)"},
+			struct{ rel, source string }{filepath.Join(".codex", "skills"), "codex (project)"},
+		)
 	}
 	for _, dir := range ancestorDirsToRepoRoot(cwd) {
 		for _, sub := range projectSubdirs {
@@ -56,7 +63,7 @@ func DefaultRoots(cwd, homeDir, eulerSkillsOverride string) []Root {
 		}
 	}
 
-	// 2. Global user skill roots across Euler and all other harnesses.
+	// 2. Global user skill roots.
 	eulerGlobal := strings.TrimSpace(eulerSkillsOverride)
 	if eulerGlobal == "" && homeDir != "" {
 		eulerGlobal = filepath.Join(homeDir, ".euler", "skills")
@@ -64,7 +71,7 @@ func DefaultRoots(cwd, homeDir, eulerSkillsOverride string) []Root {
 	if eulerGlobal != "" {
 		roots = append(roots, Root{Path: eulerGlobal, Source: "euler"})
 	}
-	if homeDir != "" {
+	if importAll && homeDir != "" {
 		roots = append(roots,
 			Root{Path: filepath.Join(homeDir, ".agents", "skills"), Source: "agents"},
 			Root{Path: filepath.Join(homeDir, ".pi", "agent", "skills"), Source: "pi"},
@@ -78,13 +85,14 @@ func DefaultRoots(cwd, homeDir, eulerSkillsOverride string) []Root {
 	return roots
 }
 
-// DiscoverAll discovers and deduplicates skills across all DefaultRoots for cwd.
-func DiscoverAll(cwd, eulerSkillsOverride string) []Skill {
+// DiscoverAll discovers and deduplicates skills for cwd.
+// When importAll is false, only Euler's own paths (.euler/skills and ~/.euler/skills) are scanned.
+func DiscoverAll(cwd, eulerSkillsOverride string, importAll bool) []Skill {
 	if strings.TrimSpace(cwd) == "" {
 		cwd, _ = os.Getwd()
 	}
 	homeDir, _ := os.UserHomeDir()
-	return Discover(DefaultRoots(cwd, homeDir, eulerSkillsOverride))
+	return Discover(DefaultRoots(cwd, homeDir, eulerSkillsOverride, importAll))
 }
 
 // Discover scans roots in priority order, parses SKILL.md (and flat root .md) files,
