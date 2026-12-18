@@ -1,0 +1,1332 @@
+package tui
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	xansi "github.com/charmbracelet/x/ansi"
+
+	"euler/internal/agent"
+	"euler/internal/bgjob"
+	"euler/internal/llm"
+	"euler/internal/session"
+	"euler/internal/settings"
+	"euler/internal/skills"
+	"euler/internal/termui"
+)
+
+func typeText(app *App, ctx *termui.Context, s string) {
+	for _, r := range s {
+		app.OnKey(termui.KeyEvent{Type: termui.KeyRune, Rune: r}, ctx)
+	}
+}
+
+func TestAppTwoHorizontalBarsAndScrollbackCommitFlow(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(80, 24)
+	app.OnResize(80, 24, ctx)
+
+	// Verify live View renders two full-width horizontal bars + active model/thinking meta.
+	view := xansi.Strip(app.View())
+	bar := strings.Repeat("─", 80)
+	if count := strings.Count(view, bar); count != 2 {
+		t.Fatalf("expected 2 horizontal bars of width 80, found %d\nview:\n%s", count, view)
+	}
+	for _, want := range []string{"deepseek-flash", "thinking: high"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expected view to contain %q\nview:\n%s", want, view)
+		}
+	}
+
+	// Simulate full [Thinking -> Tool call -> Thinking again -> Final answer] flow.
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "list files"}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingDelta, Iteration: 1, Text: "I should run ls."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallStart, ToolName: "bash", Command: "ls"}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallEnd, ToolName: "bash", Command: "ls", Output: "main.go\nAGENTS.md\n", ExitCode: 0, Duration: 12 * time.Millisecond}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 2}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingDelta, Iteration: 2, Text: "Now summarize."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 2}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerStart, Iteration: 2}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 2, Text: "Found `main.go` and `AGENTS.md`."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerEnd, Iteration: 2}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventTurnDone}}, ctx)
+
+	// Default view renders compact 1-line inner-chain items (○ Thought, ● Bash) and full Euler Markdown.
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{
+		"list files",
+		"○ Thought",
+		"I should run ls.",
+		"● Bash (ls)",
+		"Now summarize.",
+		"Euler",
+		"Found",
+		"main.go",
+		"AGENTS.md",
+	} {
+		if !strings.Contains(committed, want) {
+			t.Errorf("expected committed scrollback to contain %q\ncommitted:\n%s", want, committed)
+		}
+	}
+	if app.liveBlock != nil {
+		t.Fatal("expected liveBlock to be nil after turn completes")
+	}
+}
+
+func TestModelCommandInteractivePicker(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(90, 28)
+	app.OnResize(90, 28, ctx)
+
+	app.input.SetValue("/model")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modeModelPicker {
+		t.Fatal("expected /model to open interactive model picker")
+	}
+
+	pickerView := xansi.Strip(app.View())
+	for _, want := range []string{"model ❯", "deepseek-flash", "deepseek-v4-pro", "[high]"} {
+		if !strings.Contains(pickerView, want) {
+			t.Errorf("expected picker view to contain %q\nview:\n%s", want, pickerView)
+		}
+	}
+
+	bar := strings.Repeat("─", 90)
+	lastBarIdx := strings.LastIndex(pickerView, bar)
+	modelListIdx := strings.Index(pickerView, "deepseek-v4-pro")
+	if !(lastBarIdx >= 0 && modelListIdx > lastBarIdx) {
+		t.Fatalf("expected model picker below the bottom horizontal bar\nview:\n%s", pickerView)
+	}
+
+	// Move down to deepseek-v4-pro and press right (empty search) to switch thinking high -> xhigh.
+	app.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modePrompt {
+		t.Fatal("expected Enter to close picker")
+	}
+	if ag.Model() != "deepseek-v4-pro" {
+		t.Fatalf("agent model = %q, want deepseek-v4-pro", ag.Model())
+	}
+	if ag.ThinkingEffort() != "xhigh" {
+		t.Fatalf("agent thinking = %q, want xhigh", ag.ThinkingEffort())
+	}
+
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committed, "Switched model to deepseek-v4-pro (thinking: xhigh)") {
+		t.Errorf("expected switch confirmation committed to scrollback\ncommitted:\n%s", committed)
+	}
+}
+
+func TestModelPickerSearchAndMaxFiveScroll(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "model-1", "high"), "You are Euler.")
+	app := New(ag, nil, "model-1", "high")
+	app.models = []llm.ModelInfo{
+		{ID: "model-1", Name: "Alpha One"},
+		{ID: "model-2", Name: "Beta Two"},
+		{ID: "model-3", Name: "Gamma Three"},
+		{ID: "model-4", Name: "Delta Four"},
+		{ID: "model-5", Name: "Epsilon Five"},
+		{ID: "model-6", Name: "Zeta Six"},
+		{ID: "model-7", Name: "Eta Seven"},
+	}
+
+	ctx := termui.NewTestContext(90, 28)
+	app.OnResize(90, 28, ctx)
+
+	app.input.SetValue("/model")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	initial := xansi.Strip(app.renderModelPicker())
+	if !strings.Contains(initial, "model-5") || strings.Contains(initial, "model-6") {
+		t.Fatalf("expected initial picker window to show max 5 models (1..5)\npicker:\n%s", initial)
+	}
+	if !strings.Contains(initial, "(1/7)") {
+		t.Fatalf("expected pagination counter (1/7)\npicker:\n%s", initial)
+	}
+
+	for i := 0; i < 5; i++ {
+		app.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
+	}
+	scrolled := xansi.Strip(app.renderModelPicker())
+	if !strings.Contains(scrolled, "model-6") || strings.Contains(scrolled, "model-1") {
+		t.Fatalf("expected scrolled window to show model-6\npicker:\n%s", scrolled)
+	}
+	if !strings.Contains(scrolled, "(6/7)") {
+		t.Fatalf("expected pagination counter (6/7)\npicker:\n%s", scrolled)
+	}
+
+	typeText(app, ctx, "zeta")
+	filtered := xansi.Strip(app.renderModelPicker())
+	if !strings.Contains(filtered, "model-6") || strings.Contains(filtered, "model-5") {
+		t.Fatalf("expected search 'zeta' to filter to model-6 only\npicker:\n%s", filtered)
+	}
+
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if ag.Model() != "model-6" {
+		t.Fatalf("expected Enter after search to select model-6, got %q", ag.Model())
+	}
+}
+
+func TestQuitSlashCommand(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(80, 24)
+
+	app.input.SetValue("/q")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if !ctx.Quitting() {
+		t.Fatal("expected /q to request quit")
+	}
+}
+
+func TestCtrlCDoesNotQuit(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(80, 24)
+	app.OnResize(80, 24, ctx)
+
+	for _, mode := range []uiMode{modePrompt, modeModelPicker, modeEffortPicker, modeViewPicker, modeSettingsPicker, modeSessionPicker} {
+		app.mode = mode
+		app.OnKey(termui.KeyEvent{Type: termui.KeyCtrlC}, ctx)
+		if ctx.Quitting() {
+			t.Fatalf("expected Ctrl+C NOT to quit in mode %v", mode)
+		}
+	}
+}
+
+func TestMarkdownRenderingAndFenceClosing(t *testing.T) {
+	if got := closeOpenFences("```go\nfmt.Println(1)"); !strings.HasSuffix(got, "\n```") {
+		t.Fatalf("expected unclosed fence to be closed, got %q", got)
+	}
+	if got := closeOpenFences("```go\nfmt.Println(1)\n```"); got != "```go\nfmt.Println(1)\n```" {
+		t.Fatalf("expected closed fence unchanged, got %q", got)
+	}
+
+	r := newMarkdownRenderer()
+	md := "## Summary\n\nHere is **bold** text and code:\n\n```go\nfmt.Println(\"hello\")\n```\n"
+	out := xansi.Strip(r.Render(md, 76, false))
+
+	if strings.Contains(out, "## ") {
+		t.Errorf("expected heading hash prefix to be stripped, got:\n%s", out)
+	}
+	if strings.Contains(out, "**bold**") {
+		t.Errorf("expected bold markdown markers to be rendered, got:\n%s", out)
+	}
+	if strings.Contains(out, "```") {
+		t.Errorf("expected fenced code markers to be rendered, got:\n%s", out)
+	}
+	for _, want := range []string{"Summary", "bold", "Println", "hello"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected rendered markdown to contain %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestResumeCommandInteractivePicker(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	now := time.Now()
+	older := session.Session{
+		ID:             "20261218-110000-111111",
+		Title:          "Older session about Go",
+		CreatedAt:      now.Add(-2 * time.Hour),
+		UpdatedAt:      now.Add(-2 * time.Hour),
+		Model:          "deepseek-v4-pro",
+		ThinkingEffort: "max",
+		TurnCount:      1,
+		Messages: []llm.Message{
+			{Role: "system", Content: "You are Euler."},
+			{Role: "user", Content: "Older session about Go"},
+			{Role: "assistant", ReasoningContent: "Think about Go.", Content: "Go is great."},
+		},
+		Blocks: []session.Block{
+			{Kind: "user", Text: "Older session about Go"},
+			{Kind: "thinking", Iteration: 1, Text: "Think about Go."},
+			{Kind: "answer", Text: "Go is great."},
+		},
+	}
+	newer := session.Session{
+		ID:             "20261218-120000-222222",
+		Title:          "Newer session about bash",
+		CreatedAt:      now.Add(-5 * time.Minute),
+		UpdatedAt:      now.Add(-5 * time.Minute),
+		Model:          "deepseek-flash",
+		ThinkingEffort: "high",
+		TurnCount:      1,
+		Messages: []llm.Message{
+			{Role: "system", Content: "You are Euler."},
+			{Role: "user", Content: "Newer session about bash"},
+			{Role: "assistant", Content: "Done."},
+		},
+	}
+	if err := store.Save(older); err != nil {
+		t.Fatalf("Save older: %v", err)
+	}
+	if err := store.Save(newer); err != nil {
+		t.Fatalf("Save newer: %v", err)
+	}
+
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, store, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(100, 28)
+	app.OnResize(100, 28, ctx)
+
+	app.input.SetValue("/resume")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modeSessionPicker {
+		t.Fatal("expected /resume to open interactive session picker")
+	}
+
+	pickerView := xansi.Strip(app.View())
+	for _, want := range []string{"Newer session about bash", "Older session about Go"} {
+		if !strings.Contains(pickerView, want) {
+			t.Errorf("expected picker view to contain %q\nview:\n%s", want, pickerView)
+		}
+	}
+
+	// Move down to older session and resume.
+	app.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modePrompt {
+		t.Fatal("expected Enter to close session picker")
+	}
+	if app.sessionID != older.ID {
+		t.Fatalf("sessionID = %q, want %q", app.sessionID, older.ID)
+	}
+	if ag.Model() != "deepseek-v4-pro" || ag.ThinkingEffort() != "max" {
+		t.Fatalf("expected restored model/thinking deepseek-v4-pro/max, got %s/%s", ag.Model(), ag.ThinkingEffort())
+	}
+	if gotHist := ag.History(); len(gotHist) != 3 || gotHist[1].Content != "Older session about Go" {
+		t.Fatalf("unexpected restored history: %+v", gotHist)
+	}
+
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{"Older session about Go", "Go is great.", "Resumed session"} {
+		if !strings.Contains(committed, want) {
+			t.Errorf("expected resumed scrollback to contain %q\ncommitted:\n%s", want, committed)
+		}
+	}
+}
+
+func TestStreamingLongAnswerBoundsLiveViewAndCommitsFullAnswer(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(80, 14)
+	app.OnResize(80, 14, ctx)
+
+	app.busy = true
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerStart, Iteration: 1}}, ctx)
+
+	var sb strings.Builder
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&sb, "Line %d of response\n", i)
+	}
+	sb.WriteString("FINAL_MARKER")
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Text: sb.String()}}, ctx)
+
+	// While streaming, live view should stay bounded to terminal height and show the live tail.
+	liveView := xansi.Strip(app.View())
+	if lines := strings.Count(liveView, "\n") + 1; lines > 14 {
+		t.Fatalf("expected live streaming view <= 14 rows, got %d\nview:\n%s", lines, liveView)
+	}
+	if !strings.Contains(liveView, "FINAL_MARKER") {
+		t.Fatalf("expected live streaming view to show trailing FINAL_MARKER\nview:\n%s", liveView)
+	}
+
+	// On AnswerEnd, the full unclipped answer (Line 1 .. FINAL_MARKER) commits to native scrollback.
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerEnd, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventTurnDone}}, ctx)
+
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committed, "Line 1 of response") || !strings.Contains(committed, "FINAL_MARKER") {
+		t.Fatalf("expected complete answer committed to scrollback\ncommitted:\n%s", committed)
+	}
+}
+
+func TestSlashCommandAutoSuggest(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(90, 24)
+	app.OnResize(90, 24, ctx)
+
+	typeText(app, ctx, "/")
+
+	view := xansi.Strip(app.View())
+	for _, want := range []string{"❯ /model", "/effort", "/views (/view)", "/skills (/skill)", "/context", "/settings", "/new", "/resume", "/quit (/q, /exit)"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expected slash suggestions to contain %q\nview:\n%s", want, view)
+		}
+	}
+	bar := strings.Repeat("─", 90)
+	lastBarIdx := strings.LastIndex(view, bar)
+	suggIdx := strings.Index(view, "Switch model and thinking effort")
+	if !(lastBarIdx >= 0 && suggIdx > lastBarIdx) {
+		t.Fatalf("expected slash suggestions below the bottom horizontal bar\nview:\n%s", view)
+	}
+
+	typeText(app, ctx, "q")
+	if sugg := app.slashSuggestions(); len(sugg) != 1 || sugg[0].name != "/quit" {
+		t.Fatalf("expected single /quit suggestion for /q, got %+v", sugg)
+	}
+
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEsc}, ctx)
+	if len(app.slashSuggestions()) != 0 {
+		t.Fatal("expected Esc to dismiss slash suggestions")
+	}
+
+	app.input.SetValue("/")
+	app.slashDismissed = false
+	typeText(app, ctx, "m")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyTab}, ctx)
+	if got := app.input.Value(); got != "/model" {
+		t.Fatalf("expected Tab to autocomplete /model, got %q", got)
+	}
+
+	typeText(app, ctx, " ")
+	if len(app.slashSuggestions()) != 0 {
+		t.Fatal("expected suggestions to hide when typing command arguments")
+	}
+
+	app.input.SetValue("/m")
+	app.slashDismissed = false
+	app.syncSlashSelection()
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modeModelPicker {
+		t.Fatal("expected Enter on /m to complete and run /model")
+	}
+}
+
+func TestEffortCommandSlider(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(100, 28)
+	app.OnResize(100, 28, ctx)
+
+	app.input.SetValue("/effort")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modeEffortPicker {
+		t.Fatal("expected /effort to open effort slider")
+	}
+
+	sliderView := xansi.Strip(app.View())
+	for _, want := range []string{
+		"Set Effort",
+		"off", "low", "medium", "high", "xhigh", "max",
+		"◉",
+		"(current)",
+		"Keyboard: ←/→ Effort  enter Select  esc Go Back",
+	} {
+		if !strings.Contains(sliderView, want) {
+			t.Errorf("expected effort slider to contain %q\nview:\n%s", want, sliderView)
+		}
+	}
+
+	bar := strings.Repeat("─", 100)
+	lastBarIdx := strings.LastIndex(sliderView, bar)
+	sliderIdx := strings.Index(sliderView, "Set Effort")
+	if !(lastBarIdx >= 0 && sliderIdx > lastBarIdx) {
+		t.Fatalf("expected effort slider below the bottom horizontal bar\nview:\n%s", sliderView)
+	}
+
+	// Step right twice: high -> xhigh -> max, then confirm with Enter.
+	app.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modePrompt {
+		t.Fatal("expected Enter to close effort slider")
+	}
+	if ag.ThinkingEffort() != "max" || app.thinkingEffort != "max" {
+		t.Fatalf("expected effort=max, got agent=%q tui=%q", ag.ThinkingEffort(), app.thinkingEffort)
+	}
+
+	// Shorthand /effort off sets effort immediately.
+	app.input.SetValue("/effort off")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if ag.ThinkingEffort() != "off" || app.thinkingEffort != "off" {
+		t.Fatalf("expected effort=off, got agent=%q tui=%q", ag.ThinkingEffort(), app.thinkingEffort)
+	}
+
+	// Esc keeps effort untouched.
+	app.input.SetValue("/effort")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEsc}, ctx)
+	if app.mode != modePrompt || ag.ThinkingEffort() != "off" {
+		t.Fatalf("expected Esc to keep effort=off, got mode=%v effort=%q", app.mode, ag.ThinkingEffort())
+	}
+
+	for _, lvl := range []string{"off", "low", "medium", "high"} {
+		if isHighCostEffort(lvl) {
+			t.Errorf("expected %q not to be high-cost", lvl)
+		}
+	}
+	for _, lvl := range []string{"xhigh", "max"} {
+		if !isHighCostEffort(lvl) {
+			t.Errorf("expected %q to be high-cost (red slider)", lvl)
+		}
+	}
+}
+
+func TestTurnDividerSeparatesUserAssistantPairs(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(80, 28)
+	app.OnResize(80, 28, ctx)
+
+	divider := strings.Repeat("─", 76)
+
+	// First user prompt should NOT have a turn divider.
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "first question"}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockAnswer, text: "first answer"}, ctx)
+	turn1 := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if strings.Contains(turn1, divider) {
+		t.Fatalf("expected no turn divider for first turn\nturn1:\n%s", turn1)
+	}
+
+	// Second user prompt SHOULD commit a horizontal divider above it.
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "second question"}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockAnswer, text: "second answer"}, ctx)
+	turn2 := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if count := strings.Count(turn2, divider); count != 1 {
+		t.Fatalf("expected 1 turn divider before second turn, got %d\nturn2:\n%s", count, turn2)
+	}
+	if strings.Index(turn2, divider) > strings.Index(turn2, "second question") {
+		t.Fatalf("expected divider above second question\nturn2:\n%s", turn2)
+	}
+}
+
+func TestStartupWordmarkCommittedOnNewSession(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(80, 24)
+
+	app.Init(ctx)
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, row := range eulerWordmarkRows {
+		if !strings.Contains(committed, row) {
+			t.Errorf("expected startup banner to contain wordmark row %q\ncommitted:\n%s", row, committed)
+		}
+	}
+	if !strings.Contains(committed, "deepseek-flash  ·  thinking: high  ·  tool: bash") {
+		t.Errorf("expected model/thinking summary in startup banner\ncommitted:\n%s", committed)
+	}
+}
+
+func TestTUISteeringWhileBusy(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(90, 24)
+	app.OnResize(90, 24, ctx)
+
+	// Simulate an active streaming turn with a live steering channel.
+	app.busy = true
+	app.steerCh = make(chan string, 4)
+	app.liveBlock = &transcriptBlock{kind: blockThinking, iteration: 1, text: "Working on initial plan...", active: true}
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "initial task"}, ctx)
+	_ = ctx.DrainCommitted()
+
+	// Prompt input remains editable while busy; typing + Enter steers immediately.
+	typeText(app, ctx, "focus on main.go instead")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	select {
+	case got := <-app.steerCh:
+		if got != "focus on main.go instead" {
+			t.Fatalf("steerCh got %q, want %q", got, "focus on main.go instead")
+		}
+	default:
+		t.Fatal("expected steering message on steerCh")
+	}
+
+	viewPending := xansi.Strip(app.View())
+	if !strings.Contains(viewPending, "↳ steering: focus on main.go instead") {
+		t.Errorf("expected pending steering indicator in View\nview:\n%s", viewPending)
+	}
+
+	// Running step finishes undisturbed, then EventSteerInjected commits the steering prompt.
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 1}}, ctx)
+	if app.liveBlock != nil {
+		t.Fatal("expected EventThinkingEnd to flush liveBlock to scrollback")
+	}
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventSteerInjected, Text: "focus on main.go instead"}}, ctx)
+	if len(app.pendingSteers) != 0 {
+		t.Fatalf("expected pendingSteers cleared, got %v", app.pendingSteers)
+	}
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committed, "Working on initial plan...") || !strings.Contains(committed, "focus on main.go instead") {
+		t.Fatalf("expected undisturbed thought and injected steering prompt in scrollback\ncommitted:\n%s", committed)
+	}
+}
+
+func TestTUIBackgroundJobsDoubleBarAndAutoWake(t *testing.T) {
+	bgMgr := bgjob.NewManager(t.TempDir())
+	defer bgMgr.Close()
+
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	ag.SetBackgroundManager(bgMgr)
+
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(80, 24)
+	app.OnResize(80, 24, ctx)
+
+	// Start two concurrent background commands and verify layout:
+	// | ❯ input ... | bg-1 \n bg-2 | footer (3 single ─ horizontal bars, 1 trimmed line per job).
+	longCmd := "sleep 0.25 && echo " + strings.Repeat("abcdefghij", 10)
+	job1, err := bgMgr.Start(longCmd)
+	if err != nil {
+		t.Fatalf("bgMgr.Start job1: %v", err)
+	}
+	job2, err := bgMgr.Start("sleep 0.25 && echo second")
+	if err != nil {
+		t.Fatalf("bgMgr.Start job2: %v", err)
+	}
+
+	view := xansi.Strip(app.View())
+	singleBar := strings.Repeat("─", 80)
+	if count := strings.Count(view, singleBar); count != 3 {
+		t.Fatalf("expected 3 single horizontal lines (─) for | input | bg-1 \\n bg-2 | footer, got %d\nview:\n%s", count, view)
+	}
+	if strings.Contains(view, "═") {
+		t.Fatalf("expected no double horizontal lines (═)\nview:\n%s", view)
+	}
+
+	// Verify ordering: bar1 < prompt < bar2 < bg-1 < bg-2 < bar3 < footer.
+	lines := strings.Split(view, "\n")
+	if len(lines) != 7 {
+		t.Fatalf("expected 7 lines (bar, prompt, bar, bg-1, bg-2, bar, footer), got %d:\n%s", len(lines), view)
+	}
+	if lines[0] != singleBar || lines[2] != singleBar || lines[5] != singleBar {
+		t.Fatalf("unexpected bar positions:\n%s", view)
+	}
+	if !strings.Contains(lines[3], job1.ID) || !strings.Contains(lines[3], "...") {
+		t.Fatalf("expected trimmed bg-1 on line 3, got %q", lines[3])
+	}
+	if !strings.Contains(lines[4], job2.ID) || !strings.Contains(lines[4], "second") {
+		t.Fatalf("expected bg-2 on line 4, got %q", lines[4])
+	}
+
+	// Wait for both jobs to complete and verify auto-wake + strip disappearance.
+	deadline := time.After(3 * time.Second)
+	var lastDone bgjob.Job
+	for doneCount := 0; doneCount < 2; {
+		select {
+		case j := <-bgMgr.CompletedCh():
+			lastDone = j
+			doneCount++
+		case <-deadline:
+			t.Fatalf("timed out waiting for bg jobs (%d/2)", doneCount)
+		}
+	}
+
+	if after := app.renderBackgroundJobsBar(singleBar); after != "" {
+		t.Fatalf("expected empty bg bar once jobs finished, got %q", after)
+	}
+	app.OnEvent(bgJobCompletedMsg{job: lastDone}, ctx)
+	if !app.busy {
+		t.Fatal("expected completed background jobs to automatically wake Euler (busy=true)")
+	}
+	if app.cancelTurn != nil {
+		app.cancelTurn()
+	}
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committed, "Background "+job1.ID) || !strings.Contains(committed, "Background "+job2.ID) {
+		t.Fatalf("expected both Background completion blocks committed to scrollback\ncommitted:\n%s", committed)
+	}
+}
+
+func TestSettingsCommandAndCompactedLine(t *testing.T) {
+	settingsStore, err := settings.NewStore(filepath.Join(t.TempDir(), "settings.json"))
+	if err != nil {
+		t.Fatalf("settings.NewStore: %v", err)
+	}
+	initialSettings, err := settingsStore.Load()
+	if err != nil {
+		t.Fatalf("settingsStore.Load: %v", err)
+	}
+
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	app.SetSettingsStore(settingsStore, initialSettings)
+
+	ctx := termui.NewTestContext(100, 24)
+	app.OnResize(100, 24, ctx)
+
+	// Open /settings bottom panel.
+	app.input.SetValue("/settings")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modeSettingsPicker {
+		t.Fatal("expected /settings to open settings picker")
+	}
+	view := xansi.Strip(app.View())
+	for _, want := range []string{"auto-compact", "[true]", "auto-compaction-context", "[500K]", "enhanced-steps", "[5]", "enhanced-model", "[deepseek-flash]"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expected settings picker to contain %q\nview:\n%s", want, view)
+		}
+	}
+
+	// Toggle row 0 (auto-compact: true -> false), move down to row 1 (500K -> 300K), and save with Enter.
+	app.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyLeft}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.mode != modePrompt {
+		t.Fatal("expected Enter to close settings picker")
+	}
+	if ag.AutoCompactEnabled() || ag.AutoCompactTokens() != 300_000 {
+		t.Fatalf("agent auto-compact = (%v, %d), want (false, 300000)", ag.AutoCompactEnabled(), ag.AutoCompactTokens())
+	}
+	reloaded, err := settingsStore.Load()
+	if err != nil || reloaded.AutoCompact || reloaded.AutoCompactTokens != 300_000 {
+		t.Fatalf("expected persisted (false, 300000), got (%+v, %v)", reloaded, err)
+	}
+
+	// Shorthand /settings auto-compact true re-enables soft auto-compaction.
+	app.input.SetValue("/settings auto-compact true")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if !ag.AutoCompactEnabled() {
+		t.Fatal("expected AutoCompactEnabled=true after /settings auto-compact true")
+	}
+
+	// Compaction completion renders strictly the single line "-------- compacted -------".
+	_ = ctx.DrainCommitted()
+	app.compacting = true
+	app.busy = true
+	app.OnEvent(compactionDoneMsg{res: agent.CompactionResult{TokensBefore: 510_000, TokensAfter: 12_000}}, ctx)
+	if app.compacting || app.busy {
+		t.Fatal("expected compactionDoneMsg to clear compacting and busy flags")
+	}
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if strings.TrimSpace(committed) != "-------- compacted -------" {
+		t.Fatalf("expected single line '-------- compacted -------', got %q", committed)
+	}
+}
+
+func TestContextSlashCommand(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	ag.SetHistory([]llm.Message{
+		{Role: "system", Content: "You are Euler."},
+		{Role: "user", Content: "hello"},
+		{Role: "assistant", ReasoningContent: "thinking", Content: "world"},
+	})
+	ag.SetAutoCompact(false, 500_000)
+
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(100, 24)
+	app.OnResize(100, 24, ctx)
+
+	app.input.SetValue("/context")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{
+		"Context · deepseek-flash",
+		"/ 1.0M",
+		"free)",
+		"Breakdown:",
+		"auto-compact false",
+		"hard safety limit >95%",
+	} {
+		if !strings.Contains(committed, want) {
+			t.Errorf("expected /context output to contain %q\ncommitted:\n%s", want, committed)
+		}
+	}
+}
+
+func TestViewsSliderAndDefaultVsExpandedRendering(t *testing.T) {
+	settingsStore, err := settings.NewStore(filepath.Join(t.TempDir(), "settings.json"))
+	if err != nil {
+		t.Fatalf("settings.NewStore: %v", err)
+	}
+	initialSettings, err := settingsStore.Load()
+	if err != nil {
+		t.Fatalf("settingsStore.Load: %v", err)
+	}
+
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	app.SetSettingsStore(settingsStore, initialSettings)
+	ctx := termui.NewTestContext(100, 28)
+	app.OnResize(100, 28, ctx)
+
+	if app.viewMode != "default" {
+		t.Fatalf("initial viewMode = %q, want default", app.viewMode)
+	}
+
+	// 1. Verify default view inner-chain rendering:
+	//    - Colorless ○ for thinking (no ANSI color escape wrapping ○) + duration + 1-line trimmed preview
+	//    - Green ● for successful Bash, Red ● for failed Bash, trimmed if long
+	//    - Tight stacking between inner-chain rows, blank line before final Euler answer
+	longThought := "Hardcoding the threshold at a fixed value risks breaking across models with varying context limits. Computing the ceiling dynamically as a percentage is much safer."
+	longCmd := "cd /root/workspace/euler && gofmt -w . && go vet ./... && go test -count=1 ./... && go build -o euler . && echo done_extra_long_command_tail"
+
+	thoughtRaw := app.renderBlock(&transcriptBlock{
+		kind:      blockThinking,
+		iteration: 1,
+		text:      longThought,
+		duration:  16200 * time.Millisecond,
+	}, false)
+	if !strings.HasPrefix(thoughtRaw, " ○ ") {
+		t.Fatalf("expected colorless ○ prefix in default thinking block, got raw %q", thoughtRaw)
+	}
+	thoughtPlain := xansi.Strip(thoughtRaw)
+	if strings.Contains(thoughtPlain, "\n") {
+		t.Fatalf("expected default thinking block to be 1 line, got:\n%s", thoughtPlain)
+	}
+	if !strings.Contains(thoughtPlain, "○ Thought for 16.2s (") || !strings.Contains(thoughtPlain, "...") {
+		t.Fatalf("expected trimmed 16.2s thinking preview, got: %q", thoughtPlain)
+	}
+
+	okRaw := app.renderBlock(&transcriptBlock{
+		kind:     blockToolCall,
+		toolName: "bash",
+		command:  longCmd,
+		exitCode: 0,
+	}, false)
+	if !strings.Contains(okRaw, styleToolOK.Render("●")) {
+		t.Fatalf("expected green ● for successful Bash in default view, got raw %q", okRaw)
+	}
+	okPlain := xansi.Strip(okRaw)
+	if strings.Contains(okPlain, "\n") || !strings.Contains(okPlain, "● Bash (cd /root/workspace/euler") || !strings.Contains(okPlain, "...") {
+		t.Fatalf("expected trimmed 1-line Bash command, got: %q", okPlain)
+	}
+
+	failRaw := app.renderBlock(&transcriptBlock{
+		kind:     blockToolCall,
+		toolName: "bash",
+		command:  "exit 1",
+		exitCode: 1,
+	}, false)
+	if !strings.Contains(failRaw, styleToolFail.Render("●")) {
+		t.Fatalf("expected red ● for failed Bash in default view, got raw %q", failRaw)
+	}
+
+	// Verify tight stacking in default view (no blank line between consecutive inner-chain items;
+	// blank line inserted before final Euler answer).
+	app.commitBlock(transcriptBlock{kind: blockThinking, iteration: 1, text: "Step one reasoning.", duration: 2 * time.Second}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockToolCall, toolName: "bash", command: "ls", output: "main.go\n", exitCode: 0, duration: 12 * time.Millisecond}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockAnswer, text: "All done."}, ctx)
+	chunks := ctx.DrainCommitted()
+	if len(chunks) != 3 {
+		t.Fatalf("expected 3 committed chunks, got %d", len(chunks))
+	}
+	if strings.HasSuffix(chunks[0], "\n") {
+		t.Fatalf("expected tight stacking (no trailing blank line) after compact thinking block, got %q", chunks[0])
+	}
+	if !strings.HasPrefix(chunks[2], "\n") {
+		t.Fatalf("expected blank line separating compact inner chain from final Euler answer, got %q", chunks[2])
+	}
+
+	// 2. Open /views slider and verify all 4 stops in order below bottom horizontal bar.
+	app.input.SetValue("/views")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modeViewPicker {
+		t.Fatal("expected /views to open view slider")
+	}
+
+	sliderView := xansi.Strip(app.View())
+	for _, want := range []string{
+		"Set View",
+		"Enhanced", "minimalistic", "default", "expanded",
+		"◉",
+		"(current)",
+		"Keyboard: ←/→ View  enter Select  esc Go Back",
+	} {
+		if !strings.Contains(sliderView, want) {
+			t.Errorf("expected view slider to contain %q\nview:\n%s", want, sliderView)
+		}
+	}
+	bar := strings.Repeat("─", 100)
+	if lastBar := strings.LastIndex(sliderView, bar); !(lastBar >= 0 && strings.Index(sliderView, "Set View") > lastBar) {
+		t.Fatalf("expected view slider below bottom horizontal bar\nview:\n%s", sliderView)
+	}
+
+	// Slide right from default -> expanded and confirm with Enter.
+	// Existing committed thinking & tool blocks MUST immediately re-render expanded!
+	app.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modePrompt || app.viewMode != "expanded" {
+		t.Fatalf("expected viewMode=expanded after slider select, got mode=%v viewMode=%q", app.mode, app.viewMode)
+	}
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected switching view with existing transcript to request screen/scrollback reset")
+	}
+	replayedExpanded := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{"Thought", "Step one reasoning.", "Tool call · bash", "$ ls", "main.go", "All done.", "Switched view to expanded"} {
+		if !strings.Contains(replayedExpanded, want) {
+			t.Errorf("expected replayed expanded transcript to contain %q\nreplayed:\n%s", want, replayedExpanded)
+		}
+	}
+	reloaded, err := settingsStore.Load()
+	if err != nil || reloaded.ViewMode != "expanded" {
+		t.Fatalf("expected persisted view_mode=expanded, got (%+v, %v)", reloaded, err)
+	}
+
+	// 3. Verify /view shorthand alias switches back to default and immediately collapses existing blocks.
+	app.input.SetValue("/view default")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.viewMode != "default" {
+		t.Fatalf("expected /view default to switch back to default, got %q", app.viewMode)
+	}
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected switching back to default to request screen/scrollback reset")
+	}
+	replayedDefault := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{"○ Thought for 2.0s (Step one reasoning.)", "● Bash (ls)", "All done.", "Switched view to default"} {
+		if !strings.Contains(replayedDefault, want) {
+			t.Errorf("expected replayed default transcript to contain %q\nreplayed:\n%s", want, replayedDefault)
+		}
+	}
+	if strings.Contains(replayedDefault, "Tool call · bash") {
+		t.Errorf("expected expanded 'Tool call · bash' to be collapsed in default replay\nreplayed:\n%s", replayedDefault)
+	}
+}
+
+func TestMinimalisticViewLiveCounterFinishedSummaryAndSwitch(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(100, 28)
+	app.OnResize(100, 28, ctx)
+
+	// Switch to minimalistic via /views slider (← from default -> minimalistic + Enter).
+	app.input.SetValue("/views")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyLeft}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.viewMode != "minimalistic" {
+		t.Fatalf("expected viewMode=minimalistic, got %q", app.viewMode)
+	}
+	_ = ctx.DrainCommitted()
+	_ = ctx.TakeResetScreen()
+
+	// Simulate live multi-step turn: User -> Thinking 1 -> Bash 1 -> Thinking 2 -> Answer.
+	app.busy = true
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "check repo status"}, ctx)
+	_ = ctx.DrainCommitted()
+
+	// Step 1: Thinking #1 live.
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingDelta, Iteration: 1, Text: "Inspecting git status and tests."}}, ctx)
+	live1 := xansi.Strip(app.View())
+	for _, want := range []string{"⠋", "Thought 1 time, Tool call 0 times", "Currently Thinking: (Inspecting git status", "..."} {
+		if !strings.Contains(live1, want) {
+			t.Errorf("expected live thinking view to contain %q\nview:\n%s", want, live1)
+		}
+	}
+
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 1, Duration: 1500 * time.Millisecond}}, ctx)
+	if got := ctx.DrainCommitted(); len(got) != 0 {
+		t.Fatalf("expected inner-chain thought NOT to commit individually in minimalistic view, got %v", got)
+	}
+
+	// Step 2: Bash #1 live.
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallStart, ToolName: "bash", Command: "go test -count=1 ./..."}}, ctx)
+	live2 := xansi.Strip(app.View())
+	for _, want := range []string{"⠋", "Thought 1 time, Tool call 1 time", "Currently Bash: (go test -count=1 ./...)"} {
+		if !strings.Contains(live2, want) {
+			t.Errorf("expected live bash view to contain %q\nview:\n%s", want, live2)
+		}
+	}
+
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallEnd, ToolName: "bash", Command: "go test -count=1 ./...", Output: "ok\n", ExitCode: 0, Duration: 2300 * time.Millisecond}}, ctx)
+	if got := ctx.DrainCommitted(); len(got) != 0 {
+		t.Fatalf("expected inner-chain bash NOT to commit individually in minimalistic view, got %v", got)
+	}
+	// Between tool end and next thinking start, live summary stays visible with spinner (no flicker).
+	liveGap := xansi.Strip(app.View())
+	if !strings.Contains(liveGap, "⠋") || !strings.Contains(liveGap, "Thought 1 time, Tool call 1 time") {
+		t.Fatalf("expected live summary to stay visible during inter-step wait\nview:\n%s", liveGap)
+	}
+
+	// Step 3: Thinking #2 live.
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 2}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingDelta, Iteration: 2, Text: "All green, summarize."}}, ctx)
+	live3 := xansi.Strip(app.View())
+	for _, want := range []string{"⠋", "Thought 2 times, Tool call 1 time", "Currently Thinking: (All green, summarize.)"} {
+		if !strings.Contains(live3, want) {
+			t.Errorf("expected live thinking #2 view to contain %q\nview:\n%s", want, live3)
+		}
+	}
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 2, Duration: 1200 * time.Millisecond}}, ctx)
+
+	// Step 4: Final answer starts -> live view shows ▸ header above streaming Euler preview,
+	// and AnswerEnd commits the single ▸ line (5.0s) followed by Euler answer.
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerStart, Iteration: 2}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 2, Text: "All tests pass."}}, ctx)
+	liveAns := xansi.Strip(app.View())
+	if !strings.Contains(liveAns, "▸ Thought 2 times, Tool call 1 time · 5.0s") || !strings.Contains(liveAns, "All tests pass.") {
+		t.Fatalf("expected live streaming answer view to show ▸ summary above Euler preview\nview:\n%s", liveAns)
+	}
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerEnd, Iteration: 2, HasToolCalls: false}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventTurnDone}}, ctx)
+
+	flushed := ctx.DrainCommitted()
+	if len(flushed) != 2 {
+		t.Fatalf("expected 2 committed chunks (▸ summary + Euler answer), got %d: %v", len(flushed), flushed)
+	}
+	summaryPlain := xansi.Strip(flushed[0])
+	if !strings.Contains(summaryPlain, "▸ Thought 2 times, Tool call 1 time · 5.0s") {
+		t.Fatalf("unexpected minimalistic summary line: %q", summaryPlain)
+	}
+	if strings.Contains(summaryPlain, "Currently") || strings.Contains(summaryPlain, "○") || strings.Contains(summaryPlain, "●") {
+		t.Fatalf("expected finished minimalistic line without live prefix or circle dots, got %q", summaryPlain)
+	}
+
+	ansCommitted := xansi.Strip(flushed[1])
+	if !strings.Contains(ansCommitted, "Euler") || !strings.Contains(ansCommitted, "All tests pass.") {
+		t.Fatalf("expected final Euler answer committed cleanly, got:\n%s", ansCommitted)
+	}
+
+	// Verify intermediate narration (HasToolCalls=true) IS shown in minimalistic view.
+	app.busy = true
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 1, Duration: time.Second}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerStart, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 1, Text: "Let me check that directory."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerEnd, Iteration: 1, HasToolCalls: true}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventTurnDone}}, ctx)
+	midCommitted := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(midCommitted, "▸ Thought 1 time · 1.0s") || !strings.Contains(midCommitted, "Let me check that directory.") {
+		t.Fatalf("expected minimalistic view to show intermediate narration\ncommitted:\n%s", midCommitted)
+	}
+
+	// Switching minimalistic -> default expands the single ▸ summary into individual ○ Thought / ● Bash rows.
+	app.input.SetValue("/views default")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected screen reset when switching minimalistic -> default")
+	}
+	expandedToDefault := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{"○ Thought for 1.5s", "● Bash (go test -count=1 ./...)", "○ Thought for 1.2s", "All tests pass."} {
+		if !strings.Contains(expandedToDefault, want) {
+			t.Errorf("expected default replay to contain %q\nreplayed:\n%s", want, expandedToDefault)
+		}
+	}
+
+	// Switching default -> minimalistic collapses everything right back into 1 finished ▸ line.
+	app.input.SetValue("/views minimalistic")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected screen reset when switching default -> minimalistic")
+	}
+	collapsedBack := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(collapsedBack, "▸ Thought 2 times, Tool call 1 time · 5.0s") {
+		t.Fatalf("expected minimalistic replay to collapse back to single ▸ summary\nreplayed:\n%s", collapsedBack)
+	}
+	if strings.Contains(collapsedBack, "● Bash") || strings.Contains(collapsedBack, "○ Thought") {
+		t.Fatalf("expected no individual default rows in minimalistic replay\nreplayed:\n%s", collapsedBack)
+	}
+}
+
+func TestEnhancedViewBatchingQueueingPersistenceAndFallback(t *testing.T) {
+	var apiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := apiCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I have installed pytorch version 2.15.0+xpu\"}}]}\n\n")
+		} else {
+			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Verified GPU availability with torch.xpu\"}}]}\n\n")
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	sessStore, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("session.NewStore: %v", err)
+	}
+	settingsStore, err := settings.NewStore(filepath.Join(t.TempDir(), "settings.json"))
+	if err != nil {
+		t.Fatalf("settings.NewStore: %v", err)
+	}
+	cfg := settings.Default()
+	cfg.EnhancedSteps = 3 // batch every 3 steps for deterministic testing
+
+	ag := agent.New(llm.NewClient(srv.URL, "k", "deepseek-v4-pro", "high"), "You are Euler.")
+	// Seed minimal LLM history so saveCurrentSession persists the session.
+	ag.SetHistory([]llm.Message{
+		{Role: "system", Content: "You are Euler."},
+		{Role: "user", Content: "old turn"},
+		{Role: "assistant", Content: "old answer"},
+		{Role: "user", Content: "install pytorch and check gpu"},
+		{Role: "assistant", Content: "PyTorch is ready."},
+	})
+
+	app := New(ag, sessStore, "deepseek-v4-pro", "high")
+	app.SetSettingsStore(settingsStore, cfg)
+	ctx := termui.NewTestContext(100, 28)
+	app.OnResize(100, 28, ctx)
+
+	// Part A: Turn 1 runs in default view (no Enhanced summaries stored).
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "old turn"}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockThinking, iteration: 1, text: "Checking old state.", duration: time.Second}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockToolCall, toolName: "bash", command: "ls", exitCode: 0}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockAnswer, text: "old answer"}, ctx)
+	_ = ctx.DrainCommitted()
+
+	// Part B: Switch to Enhanced view mid-session; Turn 1 falls back cleanly to default view.
+	app.input.SetValue("/views enhanced")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.viewMode != "enhanced" {
+		t.Fatalf("expected viewMode=enhanced, got %q", app.viewMode)
+	}
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected screen reset when switching to enhanced with existing blocks")
+	}
+	fallbackReplay := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(fallbackReplay, "○ Thought for 1.0s") || !strings.Contains(fallbackReplay, "● Bash (ls)") {
+		t.Fatalf("expected Turn 1 without Enhanced summaries to fall back to default view\nreplayed:\n%s", fallbackReplay)
+	}
+
+	// Verify /settings shorthand works for enhanced-steps and enhanced-model.
+	app.input.SetValue("/settings enhanced-steps 3")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.userSettings.EnhancedSteps != 3 {
+		t.Fatalf("EnhancedSteps = %d, want 3", app.userSettings.EnhancedSteps)
+	}
+	_ = ctx.DrainCommitted()
+
+	// Part C: Turn 2 starts in Enhanced view with 5 inner-chain steps (batch 0 = 3 steps, batch 1 = 2 leftover steps).
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "install pytorch and check gpu"}, ctx)
+	app.beginEnhancedTurn("install pytorch and check gpu")
+	app.busy = true
+	_ = ctx.DrainCommitted()
+
+	// Steps 1, 2, 3 -> triggers background batch #0 asynchronously.
+	// Also simulate mid-chain narration alongside tool_calls (HasToolCalls=true) to verify
+	// it is discarded cleanly and NEVER prints a premature "Euler" block or flushes a batch early.
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingDelta, Iteration: 1, Text: "Install pytorch xpu."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 1, Duration: time.Second}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerStart, Iteration: 1}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 1, Text: "I'll install pytorch now."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerEnd, Iteration: 1, HasToolCalls: true}}, ctx)
+	if got := ctx.DrainCommitted(); len(got) != 0 {
+		t.Fatalf("expected mid-chain narration NOT to commit in Enhanced mode, got %v", got)
+	}
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallStart, ToolName: "bash", Command: "pip install torch==2.15.0+xpu"}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallEnd, ToolName: "bash", Command: "pip install torch==2.15.0+xpu", Output: "ok", ExitCode: 0, Duration: 2 * time.Second}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 2}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingDelta, Iteration: 2, Text: "Now verify GPU."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 2, Duration: time.Second}}, ctx)
+
+	// Wait for batch #0 event without delivering it yet, and verify nothing inner-chain committed individually.
+	ev0, ok := ctx.WaitEvent(3 * time.Second)
+	if !ok {
+		t.Fatal("timed out waiting for Enhanced batch #0 summary event")
+	}
+	if got := ctx.DrainCommitted(); len(got) != 0 {
+		t.Fatalf("expected no individual inner-chain commits in Enhanced mode, got %v", got)
+	}
+
+	// Steps 4, 5 (< batch size 3), then Final Answer arrives -> must queue final answer & dispatch batch #1!
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallStart, ToolName: "bash", Command: "python -c 'import torch'"}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventToolCallEnd, ToolName: "bash", Command: "python -c 'import torch'", Output: "True", ExitCode: 0, Duration: time.Second}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingStart, Iteration: 3}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingDelta, Iteration: 3, Text: "Ready to reply."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventThinkingEnd, Iteration: 3, Duration: time.Second}}, ctx)
+
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerStart, Iteration: 3}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerDelta, Iteration: 3, Text: "PyTorch is ready."}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventAnswerEnd, Iteration: 3}}, ctx)
+	app.OnEvent(agentEventMsg{event: agent.Event{Type: agent.EventTurnDone}}, ctx)
+
+	if !app.busy || !app.enhanced.holdingAnswer {
+		t.Fatalf("expected final answer to be queued while Enhanced summaries complete (busy=%v holding=%v)", app.busy, app.enhanced != nil && app.enhanced.holdingAnswer)
+	}
+	if liveWait := xansi.Strip(app.View()); !strings.Contains(liveWait, "Summarizing...") {
+		t.Fatalf("expected live view to show Summarizing..., got:\n%s", liveWait)
+	}
+	if got := ctx.DrainCommitted(); len(got) != 0 {
+		t.Fatalf("expected final answer NOT committed before summaries complete, got %v", got)
+	}
+
+	ev1, ok := ctx.WaitEvent(3 * time.Second)
+	if !ok {
+		t.Fatal("timed out waiting for Enhanced batch #1 summary event")
+	}
+
+	// Deliver batch #1 BEFORE batch #0 to prove strict sequential ordering!
+	app.OnEvent(ev1, ctx)
+	if got := ctx.DrainCommitted(); len(got) != 0 {
+		t.Fatalf("expected out-of-order batch #1 to wait for batch #0, got %v", got)
+	}
+	app.OnEvent(ev0, ctx)
+
+	if app.busy {
+		t.Fatal("expected turn to finish once all Enhanced summaries completed")
+	}
+	committedChunks := ctx.DrainCommitted()
+	joined := xansi.Strip(strings.Join(committedChunks, "\n"))
+	idx1 := strings.Index(joined, "✦ I have installed pytorch version 2.15.0+xpu")
+	idx2 := strings.Index(joined, "✦ Verified GPU availability with torch.xpu")
+	idxAns := strings.Index(joined, "PyTorch is ready.")
+	if !(idx1 >= 0 && idx2 > idx1 && idxAns > idx2) {
+		t.Fatalf("expected ordered summaries followed by queued final answer\ncommitted:\n%s", joined)
+	}
+
+	// Part D: Session persistence & /resume restores saved ✦ summaries with ZERO extra API calls!
+	callsBeforeResume := apiCalls.Load()
+	savedSess, err := sessStore.Load(app.sessionID)
+	if err != nil {
+		t.Fatalf("load saved session %q: %v", app.sessionID, err)
+	}
+
+	app2 := New(ag, sessStore, "deepseek-v4-pro", "high")
+	app2.SetSettingsStore(settingsStore, settings.Settings{
+		AutoCompact:       true,
+		AutoCompactTokens: 500_000,
+		ViewMode:          "enhanced",
+		EnhancedSteps:     3,
+		EnhancedModel:     "deepseek-flash",
+	})
+	ctx2 := termui.NewTestContext(100, 28)
+	app2.OnResize(100, 28, ctx2)
+	app2.applyResumedSession(savedSess, ctx2)
+
+	resumed := xansi.Strip(strings.Join(ctx2.DrainCommitted(), "\n"))
+	for _, want := range []string{
+		"○ Thought for 1.0s", // Turn 1 fallback
+		"● Bash (ls)",        // Turn 1 fallback
+		"✦ I have installed pytorch version 2.15.0+xpu", // Turn 2 persisted summary 1
+		"✦ Verified GPU availability with torch.xpu",    // Turn 2 persisted summary 2
+		"PyTorch is ready.",
+	} {
+		if !strings.Contains(resumed, want) {
+			t.Errorf("expected resumed Enhanced session to contain %q\nresumed:\n%s", want, resumed)
+		}
+	}
+	if apiCalls.Load() != callsBeforeResume {
+		t.Fatalf("expected 0 API calls during Enhanced session resume, got %d extra", apiCalls.Load()-callsBeforeResume)
+	}
+
+	// Switching resumed Enhanced session -> expanded shows all 5 original steps AND intermediate narration without ✦ lines.
+	app2.input.SetValue("/views expanded")
+	app2.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx2)
+	expView := xansi.Strip(strings.Join(ctx2.DrainCommitted(), "\n"))
+	if strings.Contains(expView, "✦") || !strings.Contains(expView, "$ pip install torch==2.15.0+xpu") || !strings.Contains(expView, "I'll install pytorch now.") {
+		t.Fatalf("expected expanded view to show raw steps & intermediate narration without ✦ summaries\nview:\n%s", expView)
+	}
+
+	// Switching -> minimalistic shows intermediate narration in place between collapsed ▸ groups.
+	app2.input.SetValue("/views minimalistic")
+	app2.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx2)
+	minView := xansi.Strip(strings.Join(ctx2.DrainCommitted(), "\n"))
+	for _, want := range []string{"▸ Thought 1 time · 1.0s", "I'll install pytorch now.", "▸ Thought 2 times, Tool call 2 times · 5.0s"} {
+		if !strings.Contains(minView, want) {
+			t.Fatalf("expected minimalistic replay to contain %q\nview:\n%s", want, minView)
+		}
+	}
+
+	// Switching back -> enhanced hides intermediate narration again and shows only the saved ✦ summaries + final answer.
+	app2.input.SetValue("/views enhanced")
+	app2.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx2)
+	backEnh := xansi.Strip(strings.Join(ctx2.DrainCommitted(), "\n"))
+	if strings.Contains(backEnh, "I'll install pytorch now.") || !strings.Contains(backEnh, "✦ I have installed pytorch version 2.15.0+xpu") {
+		t.Fatalf("expected Enhanced replay to hide intermediate narration and show ✦ summaries\nview:\n%s", backEnh)
+	}
+}
+
+func TestNewSessionSlashCommand(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("session.NewStore: %v", err)
+	}
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-v4-pro", "xhigh"), "You are Euler.")
+	ag.SetHistory([]llm.Message{
+		{Role: "system", Content: "You are Euler."},
+		{Role: "user", Content: "first session question"},
+		{Role: "assistant", Content: "first session answer"},
+	})
+
+	app := New(ag, store, "deepseek-v4-pro", "xhigh")
+	app.viewMode = "minimalistic"
+	ctx := termui.NewTestContext(90, 24)
+	app.OnResize(90, 24, ctx)
+
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "first session question"}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockAnswer, text: "first session answer"}, ctx)
+	app.promptHist = []string{"first session question"}
+	_ = ctx.DrainCommitted()
+
+	// Run /new: must save old session, clear history/transcript/sessionID, reset screen with wordmark,
+	// and preserve active model/thinking/view preferences.
+	app.input.SetValue("/new")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+
+	if app.sessionID != "" || app.sessionTitle != "" || len(app.blocks) != 0 || app.userTurns != 0 || len(app.promptHist) != 0 {
+		t.Fatalf("expected fresh TUI session state after /new, got id=%q title=%q blocks=%d turns=%d hist=%d",
+			app.sessionID, app.sessionTitle, len(app.blocks), app.userTurns, len(app.promptHist))
+	}
+	if hist := ag.History(); len(hist) != 1 || hist[0].Role != "system" {
+		t.Fatalf("expected agent history reset to system prompt only, got %+v", hist)
+	}
+	if ag.Model() != "deepseek-v4-pro" || ag.ThinkingEffort() != "xhigh" || app.viewMode != "minimalistic" {
+		t.Fatalf("expected preferences preserved after /new, got model=%q effort=%q view=%q",
+			ag.Model(), ag.ThinkingEffort(), app.viewMode)
+	}
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected /new to reset screen/scrollback")
+	}
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committed, eulerWordmarkRows[0]) {
+		t.Fatalf("expected /new to display startup wordmark banner\ncommitted:\n%s", committed)
+	}
+
+	// Verify outgoing session was saved to disk and is resumable via /resume.
+	summaries, err := store.List()
+	if err != nil {
+		t.Fatalf("store.List: %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Title != "first session question" {
+		t.Fatalf("expected outgoing session saved before /new, got %+v", summaries)
+	}
+}
+
+func TestSkillsCommandAndStartupBannerCount(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	app.SetSkills([]skills.Skill{
+		{Name: "artifacts", Description: "Build interactive visual pages", Source: "pi", FilePath: "/tmp/artifacts/SKILL.md"},
+		{Name: "deploy", Description: "Deploy production service", Source: "euler", FilePath: "/tmp/deploy/SKILL.md"},
+	})
+	ctx := termui.NewTestContext(100, 24)
+	app.Init(ctx)
+
+	banner := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(banner, "2 skills") {
+		t.Fatalf("expected startup banner to display '2 skills'\nbanner:\n%s", banner)
+	}
+
+	app.input.SetValue("/skills")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	out := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{"Skills · 2 loaded (deduplicated)", "artifacts", "[pi]", "deploy", "[euler]", "~/.euler/skills"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected /skills output to contain %q\nout:\n%s", want, out)
+		}
+	}
+}

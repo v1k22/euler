@@ -1,0 +1,15 @@
+# Compiled binary
+/euler
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Temporary / OS / editor files
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store

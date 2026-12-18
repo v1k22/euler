@@ -1,0 +1,269 @@
+Always build code cleanly, modularly, and with proper architecture and separation of concerns. Never simply bolt on a feature because I asked for it. If you can’t find an easy way to build it naturally, and you'd recommend a refactor to make the whole thing cleanly, stop your work ahead of time and say so.
+
+---
+
+# Euler — Personal AI Harness
+
+`AGENTS.md` is the single point of entrypoint and architectural reference for **Euler**, a personal AI terminal harness written in Go. Always keep this file updated whenever architecture, UI, tools, models, or conventions change.
+
+## Overview
+
+Euler is a Go TUI harness that connects to the DeepSeek Chat Completions API (with thinking mode enabled) and executes a streamlined agentic loop:
+
+```text
+User prompt (blue)
+  -> [Thinking ...]
+  -> [Tool call · bash]
+  -> [Thinking again ...]
+  -> [Final answer]
+```
+
+## Quick Start
+
+Ensure `DEEPSEEK_API_KEY` is exported in your environment (already configured in `~/.bashrc`):
+
+```bash
+source ~/.bashrc
+cd /root/workspace/euler
+go build -o euler .
+./euler
+```
+
+Or run directly without building:
+
+```bash
+go run .
+```
+
+### CLI Flags & Headless Mode
+
+Euler supports both the interactive TUI and non-interactive headless execution:
+
+```bash
+# Interactive TUI (default)
+./euler
+./euler --model deepseek/deepseek-v4-pro
+./euler -s <session-id>
+
+# Headless mode (streams final answer to stdout, session ID & tool trace to stderr)
+./euler --model deepseek/deepseek-flash -p "summarize this repo"
+./euler -s <session-id> -p "follow-up question"
+echo "list go files" | ./euler -p -
+```
+
+| Flag | Alias | Description |
+| --- | --- | --- |
+| `--model <id>` | `-m` | Override model ID (accepts bare `deepseek-flash` or provider-prefixed `deepseek/deepseek-flash`). |
+| `--effort <lvl>` | `-e` | Override thinking effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `--prompt <text>` | `-p` | Run in headless mode without a TTY (pass `-` to read prompt from stdin). |
+| `--session <id>` | `-s` | Resume an existing saved session by exact ID or unambiguous prefix (works in both headless and TUI modes). |
+
+### Environment Variables
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `DEEPSEEK_API_KEY` | Yes | — | DeepSeek API bearer token (loaded from environment / `~/.bashrc`). |
+| `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base URL for the OpenAI-compatible DeepSeek API. |
+| `EULER_MODEL` | No | `deepseek-flash` | Model ID to request (e.g., `deepseek-flash`, `deepseek-v4-pro`). Switchable at runtime via `/model`. |
+| `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
+| `EULER_SESSIONS_DIR` | No | `~/.local/share/euler/sessions` | Directory where JSON session files are persisted (also respects `$XDG_DATA_HOME/euler/sessions`). |
+| `EULER_SETTINGS_FILE` | No | `~/.local/share/euler/settings.json` | JSON file storing persistent `/settings` preferences (also respects `$XDG_DATA_HOME/euler/settings.json`). |
+| `EULER_SKILLS_DIR` | No | `~/.euler/skills` | Optional path to override Euler's primary global skills directory. |
+| `EULER_SYSTEM_PROMPT_FILE` | No | `prompt/system.md` | Optional path to override the system prompt file (checked in CWD, then next to the `euler` binary). |
+| `EULER_COMPACT_PROMPT_FILE` | No | `prompt/compact.md` | Optional path to override the auto-compaction prompt file (checked in CWD, then next to the `euler` binary). |
+| `EULER_ENHANCED_PROMPT_FILE` | No | `prompt/enhanced.md` | Optional path to override the Enhanced-view 1-line summary prompt file (checked in CWD, then next to the `euler` binary). |
+
+## Project Structure
+
+```text
+/root/workspace/euler/
+├── AGENTS.md                  # Single point of entrypoint & living architecture doc
+├── doc/
+│   └── design.md              # Numbered architectural & design decisions log
+├── prompt/
+│   ├── system.md              # Editable Markdown system prompt loaded at runtime
+│   ├── compact.md             # Editable Markdown auto-compaction prompt (Newton/Pi structured summary format)
+│   └── enhanced.md            # Editable Markdown prompt for Enhanced-view background 1-line status summaries
+├── go.mod / go.sum            # Go module definition (Go 1.27+, x/term, Lipgloss, Glamour)
+├── main.go                    # Entrypoint: parses CLI flags, loads config/store, runs headless or termui TUI
+├── main_test.go               # Unit tests for CLI flag parsing
+└── internal/
+    ├── config/
+    │   ├── config.go          # Env config loader & runtime prompt/system.md loader
+    │   └── config_test.go     # Unit tests for prompt/system.md and env override loading
+    ├── llm/
+    │   ├── types.go           # Chat completion request, tool schema, and SSE stream chunk types
+    │   ├── client.go          # DeepSeek SSE streaming client (reasoning_content + tool_calls + content)
+    │   └── client_test.go     # Unit tests for SSE delta assembly, effort payloads, & model normalization
+    ├── tool/
+    │   ├── bash.go            # Single tool definition (`bash` with optional `background: bool`) & foreground executor
+    │   └── bash_test.go       # Unit tests for argument parsing (command + background) & execution
+    ├── bgjob/
+    │   ├── manager.go         # Process-group background bash manager, log capture, completion channel & batched drain
+    │   └── manager_test.go    # Unit tests for background job lifecycle & batched completion drain
+    ├── agent/
+    │   ├── agent.go           # Turn loop, chain history, steering, background dispatch, wake-up prompt, error rollback
+    │   ├── compact.go         # Post-turn context compaction (cut-point preservation, iterative summary, prompt/compact.md)
+    │   ├── enhanced.go        # Background non-thinking step-batch summarizer for Enhanced view (prompt/enhanced.md)
+    │   ├── compact_test.go    # Unit tests for token-threshold triggering, chain compaction, & summary merging
+    │   ├── enhanced_test.go   # Unit tests for non-thinking model-override batch summarization & sanitization
+    │   └── agent_test.go      # Unit + steering + background + opt-in live DeepSeek multi-turn E2E test
+    ├── session/
+    │   ├── store.go           # Atomic JSON-per-session persistence (save, load, prefix match, list)
+    │   └── store_test.go      # Unit tests for session store persistence and sorting
+    ├── settings/
+    │   ├── settings.go        # Atomic JSON user settings (`auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`)
+    │   └── settings_test.go   # Unit tests for settings defaults, save/load, view mode, enhanced settings, and parsing
+    ├── skills/
+    │   ├── skills.go          # Multi-harness SKILL.md discovery (~/.euler/skills + .agents/pi/claude/codex/opencode/antigravity), deduplication, & progressive-disclosure prompt formatter
+    │   └── skills_test.go     # Unit tests for priority, symlink/name deduplication, YAML frontmatter, & prompt formatting
+    ├── headless/
+    │   ├── runner.go          # Non-interactive (-p) runner: stdout answer, stderr trace/session ID, session save/resume
+    │   └── runner_test.go     # Unit tests for headless runs, model prefix normalization, and -s resume
+    ├── termui/
+    │   ├── key.go             # Raw-mode CSI/SS3/UTF-8/Kitty & bracketed-paste key decoder
+    │   ├── input.go           # UTF-8 single-line text input widget with readline editing & scroll
+    │   ├── renderer.go        # Synchronized (CSI 2026) differential inline renderer + scrollback commits
+    │   ├── app.go             # Raw-mode TTY event loop (SIGWINCH, tick timer, coalesced async events)
+    │   └── *_test.go          # Unit tests for key decoding, text input, and differential renderer
+    └── tui/
+        ├── styles.go          # Lipgloss adaptive color palette & block styles
+        ├── markdown.go        # Cached Glamour Markdown renderer (compact theme + blue inline code + live fence closing)
+        ├── render_blocks.go   # Transcript block formatting for live preview and scrollback commit
+        ├── commands.go        # Unified slash-command registry, alias matching, and live auto-suggest list
+        ├── model_picker.go    # Bottom borderless searchable /model picker (max 5 visible, scrolling, effort toggle)
+        ├── slider.go          # Shared horizontal multi-stop interactive slider widget (used by /effort and /views)
+        ├── effort_picker.go   # Bottom interactive /effort 6-stop slider (off..max, red for xhigh/max)
+        ├── view_picker.go     # Bottom interactive /views 4-stop slider (Enhanced, minimalistic, default, expanded)
+        ├── enhanced_ui.go     # Enhanced view background batch dispatcher, ordered ✦ flush, and final-answer queueing
+        ├── skills_ui.go       # /skills list & explicit /skills <name> [task] invocation
+        ├── context_ui.go      # /context occupied vs total progress bar, KV cache hit rate, & token breakdown
+        ├── settings_picker.go # Bottom extensible /settings panel (`auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`)
+        ├── session_ui.go      # Session auto-save, bottom borderless /resume picker, and scrollback restoration
+        ├── app.go             # Euler TUI controller (uiMode state machine, live streaming + scrollback commits)
+        └── app_test.go        # View, scrollback commit, /model, /effort, /views, /resume, /q, auto-suggest, and Markdown tests
+```
+
+## Harness Specification
+
+### System, Compaction & Enhanced Prompts
+Stored in `prompt/system.md`, `prompt/compact.md`, and `prompt/enhanced.md` and loaded at runtime by `internal/config/config.go`:
+- Resolution order: `EULER_SYSTEM_PROMPT_FILE` / `EULER_COMPACT_PROMPT_FILE` / `EULER_ENHANCED_PROMPT_FILE` (explicit override, fails fast if missing) -> `./prompt/<file>` (current working directory) -> `<binary-dir>/prompt/<file>` (works even when running `euler` from other workspaces) -> built-in fallback constants.
+- `prompt/system.md` identifies the assistant as **Euler** and describes `bash` (including `background: true`).
+- `prompt/compact.md` holds Newton/Pi's structured checkpoint summarization prompt used during auto-compaction.
+- `prompt/enhanced.md` instructs the fast non-thinking background summarizer used by the `Enhanced` view to emit concise 1-line first-person status updates. Edit any prompt file directly without rebuilding.
+
+### Skills (`internal/skills`)
+Euler supports reusable `SKILL.md` skills (`agentskills.io` progressive-disclosure format) in both interactive TUI and headless (`-p`) modes:
+- **Primary Euler directories:** `.euler/skills` (project) and `~/.euler/skills` (global, overridable via `EULER_SKILLS_DIR`).
+- **Cross-harness discovery (deduplicated at startup):** Automatically merges skills from all standard harness paths in priority order (project walking up to `.git` root first, then global):
+  - Project: `.euler/skills`, `.agents/skills`, `.pi/skills`, `.claude/skills`, `.opencode/skills`, `.codex/skills`
+  - Global: `~/.euler/skills`, `~/.agents/skills`, `~/.pi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`
+- Deduplicates by resolved symlink real path and canonical skill name (highest-priority source wins), sorts alphabetically for stable KV caching, and injects only `<available_skills>` metadata (name, description, location) into the system prompt so Euler reads full `SKILL.md` instructions via `bash` on demand.
+- Inspect or explicitly invoke skills via `/skills` (alias `/skill`) and `/skills <name> [task]`.
+
+### Tooling
+- **Only one tool is registered:** `bash`.
+- Schema parameters:
+  - `command` (required string): bash command to execute.
+  - `background` (optional boolean, default `false`): when `true`, launches the command asynchronously in its own process group (`internal/bgjob`) and returns immediately with `job_id` (`bg-1`, ...), `pid`, and `log_file`.
+- Foreground execution runs via `bash -c <command>` with a `60s` timeout and output capped at `64KB` to protect memory and context limits.
+- **Automatic Background Wake-Up:** When background commands finish, Euler is automatically woken up with their exit code, duration, and output (batched into a single wake-up turn once Euler is idle, never disturbing an active thinking/output stream or open picker) so Euler can inspect and act on the result. In headless mode (`-p`), Euler waits for any background jobs it started, wakes automatically to act on them, and streams the final answer to `stdout`.
+- Tool output rendered in the TUI is capped at 24 lines per call for readability (full bounded output up to 64KB is still passed to the model).
+
+### Session Chain & Steering Model
+A single Euler session is an append-only **chain**:
+
+```text
+[user message 1, thinking part 1, tool call 1, thinking part 2, tool call 2, thinking part 3, ..., final answer 1,
+ user message 2, thinking part 2.1, tool call 2.1, ..., final answer N]
+```
+
+- **Steering (`RunTurnWithOptions`):** Always enabled by default in the interactive TUI (no separate follow-up queue). Steering strictly preserves the append-only **chain** and DeepSeek's KV prefix cache:
+  - **Never disturbed during `[thinking part]`** (in-flight reasoning finishes cleanly to preserve KV cache).
+  - **Never disturbed while writing `[final answer]`** (in-flight output tokens finish cleanly to preserve KV cache).
+  - **Never kills an already-running `[tool call]`** (the active `bash` command completes and records its output).
+  - **Steers at the clean post-tool-output boundary** (or immediately after `[final answer]` completes if steered during output): once tool output enters the chain, any remaining unstarted tool calls in the same batch receive a synthetic `"skipped: user steered the conversation"` tool result (preserving DeepSeek's `tool_calls` ↔ `tool` contract), the steering message is appended to the chain as a `user` message, and the next thinking step begins with the user's redirect.
+- **Auto-Compaction (`internal/agent/compact.go`):**
+  - Controlled by `/settings` options `auto-compact` (`true`/`false`, default `true`) and `auto-compaction-context` (default `500K`), persisted in `~/.local/share/euler/settings.json`.
+  - **Hard Safety Ceiling (`>95%` of model context window):** Even when `auto-compact` is set to `false` (to utilize the model's full context window), Euler unconditionally auto-compacts after the current run finishes once context exceeds `95%` of the active model's supported context window (`HardAutoCompactLimit()`).
+  - Tracks real DeepSeek SSE token usage and KV cache hits (`stream_options.include_usage: true`, with a `chars/4` fallback estimate).
+  - Once context reaches the active threshold, Euler **lets the current run finish completely** before compacting (and pauses background job wake-ups until compaction completes).
+  - Summarizes older messages using `prompt/compact.md` (merging `<previous-summary>` iteratively when present), preserves ~20K recent tokens starting on a clean `user` boundary, persists the compacted chain, and renders a single line in the TUI: `-------- compacted -------` (and on `stderr` in headless mode).
+
+### DeepSeek Thinking Mode Integration
+- Default model is `deepseek-flash` with default thinking effort `high`.
+- Supported thinking effort levels: `off`, `low`, `medium`, `high`, `xhigh`, `max`. Setting `off` sends `"thinking": {"type": "disabled"}` and `"reasoning_effort": "none"`; all other levels send `"thinking": {"type": "enabled"}` and `"reasoning_effort": "<level>"` with `stream: true`.
+- Available models are discovered dynamically via `GET /models` (with built-in fallback options `deepseek-flash` and `deepseek-v4-pro`).
+- The SSE client streams `delta.reasoning_content`, `delta.tool_calls`, and `delta.content` in real time.
+- Assistant messages stored in conversation history preserve both `reasoning_content` and `tool_calls` as required by DeepSeek's multi-turn thinking + tool-calling contract.
+- If a turn errors or is cancelled mid-flight (`Esc`), the session chain rolls back to the last safe checkpoint (`safeLen` with no orphaned `tool_calls`) so subsequent prompts never hit orphaned `tool_calls` errors.
+
+### Session Persistence
+- Sessions are persisted automatically after each completed turn (in both interactive TUI and headless `-p` mode) as atomic JSON files (`<YYYYMMDD-HHMMSS>-<8-hex>.json`, `0600`) under `~/.local/share/euler/sessions` (or `$XDG_DATA_HOME/euler/sessions` / `EULER_SESSIONS_DIR`).
+- Empty sessions (no prompts sent) are not written to disk.
+- Each session file stores both the complete LLM `messages` history (preserving `reasoning_content` and `tool_calls`) and the TUI `blocks` transcript plus metadata (`id`, `title`, timestamps, `model`, `thinking_effort`, `turn_count`, `work_dir`).
+- Sessions are fully interchangeable across modes: a session created in headless mode can be resumed with `euler -s <id> -p "..."`, `euler -s <id>` (interactive TUI), or `/resume` inside the TUI.
+- Resuming a session restores full LLM context, active model/thinking settings (unless overridden by `--model`/`--effort`), rendered transcript, and prompt recall history, and subsequent turns continue saving to that same session ID.
+
+### TUI Design & Keybindings
+Built on Euler's custom inline differential engine (`internal/termui`) with `lipgloss` for adaptive styling and `glamour` for terminal Markdown:
+- **Native Scrollback & Selection:** Runs inline (no alt-screen, no mouse capture), so both native click-and-drag text selection and native mouse-wheel/trackpad scrolling work out of the box. Completed turn blocks flush permanently into native scrollback; only the active streaming block and bottom chrome live in the synchronized (`CSI 2026`) differential view.
+- **Startup Banner & Footer:** Prints Euler's 8-bit pixel-art `EULER` wordmark and active session metadata once on every new session (naturally scrolling off screen as context grows) and keeps active status, model, and thinking effort (`ready · deepseek-flash · thinking: high`) in the bottom footer (with `xhigh`/`max` highlighted in red).
+- **Prompt Bar & Live Steering:** Two full-width horizontal bars (`─`) framing the user input line (with readline shortcuts `Ctrl+A`/`E`/`W`/`U`/`K`, `Alt+←`/`→`, and bracketed paste). The prompt bar stays live and editable during active turns so pressing `Enter` submits a steering message (shown as `↳ steering: ...` until delivered at the next post-tool / post-answer boundary in the chain).
+- **Background Commands Strip:** While any `bash` job with `background: true` is running, active background commands appear directly below the prompt's bottom horizontal bar (`─`) with **1 trimmed line per job** (`⠋ bg-1 · 3s · <command>...`), closed by a single matching horizontal bar (`─`) right above the footer (`─ / input / ─ / bg-1 \n bg-2 / ─ / footer`), disappearing automatically once all jobs finish and wake Euler.
+- **User Prompts:** Styled in blue (`#60A5FA` dark / `#1D4ED8` light) both while typing and in scrollback, with a horizontal divider (`─`) separating each new user prompt from the preceding `[user, assistant]` pair.
+- **Live Turn Blocks & Inner-Chain Views (`/views`):**
+  - Final `Euler` answers always render as full terminal Markdown via `charmbracelet/glamour` (underlined green `Euler` header, blue inline code without background box, per-block caching, live fence auto-closing; committed in full on completion).
+  - Inner-chain items (thinking blocks, `bash` tool calls, background completions) adapt to the active view mode persisted as `view_mode` in `settings.json`; switching views via `/views` immediately re-renders the entire current session transcript in place via `termui.Context.ResetScreen()`:
+    - `default` (default): Tightly stacked 1-line rows (`○ Thought for 16.2s (<trimmed...>)` with a **colorless** `○`; `● Bash (<trimmed command...>)` with **green** `●` on success and **red** `●` on error/timeout; `● Background bg-1 (<trimmed...>)` with green/red `●`), separated from the final `Euler` answer by one blank line.
+    - `minimalistic`: Collapses an entire contiguous inner chain into **one single line**: live spinner + real-time counters + elapsed total time + current trimmed activity while running (`⠋ Thought 2 times, Tool call 1 time · 7.2s, Currently Bash: (...)` / `Currently Thinking: (...)`), committing as `▸ Thought 2 times, Tool call 1 time · 11.4s` when finished above the final `Euler` answer.
+    - `expanded`: Full verbose inline display (`Thinking ...` / `Thought` / `Thought again` with left accent rule, `Tool call · bash` with `$ command`, exit status/duration, and up to 24-line output box).
+    - `Enhanced`: AI-narrated 1-line first-person status updates (`✦ <summary>`). Applies to turns started while `Enhanced` is active (earlier turns without saved summaries fall back cleanly to `default`). Every `N` inner-chain steps (default `5`, configurable via `/settings enhanced-steps`), Euler fires a non-blocking background LLM call on `enhanced-model` (default `deepseek-flash`, configurable via `/settings enhanced-model`) with **thinking off** (`prompt/enhanced.md`) using the user's prompt + batch steps + prior updates. While steps run, shows the live minimalistic spinner line beneath committed `✦` lines; if the final answer arrives before a full batch finishes, Euler queues the final answer (`Summarizing...`), flushes all `✦` summaries in strict order, and then prints the final `Euler` answer. Summaries persist inline in session JSON (`enhanced_summary` blocks) alongside all raw steps, so `/resume` restores them with zero redundant API calls and switching to `default`/`minimalistic`/`expanded` stays 100% lossless.
+- **Slash Commands & Bottom Panels (all borderless below the bottom horizontal bar):**
+  - Typing `/` opens a borderless auto-suggest list directly below the bottom horizontal prompt bar filtered by prefix and aliases (`↑`/`↓` to navigate, `Tab` to autocomplete, `Enter` to complete & run, `Esc` to dismiss).
+  - `/model`: Opens a searchable borderless model & thinking-effort picker directly below the bottom horizontal bar showing up to 5 models at a time (type to filter by ID/name, `↑`/`↓` to browse/scroll through all models, `Tab` or `←`/`→` when search is empty to switch thinking level, `Enter` to confirm, `Esc` to cancel).
+  - `/model <id> [effort]`: Shorthand to switch model (and optionally thinking effort) directly.
+  - `/effort`: Opens a bottom interactive 6-stop slider (`off`, `low`, `medium`, `high`, `xhigh`, `max`) directly below the bottom horizontal bar with per-level descriptions, `(current)` marker, and red highlight on `xhigh`/`max` (`←`/`→` to slide, `Enter` to select, `Esc` to go back).
+  - `/effort <level>`: Shorthand to change thinking effort directly in the current session.
+  - `/views` (alias `/view`): Opens a bottom interactive 4-stop slider (`Enhanced`, `minimalistic`, `default`, `expanded`) directly below the bottom horizontal bar (`←`/`→` to slide, `Enter` to select & persist to `settings.json`, `Esc` to go back).
+  - `/views <mode>` (or `/view <mode>`): Shorthand to switch inner-chain display view directly.
+  - `/skills` (alias `/skill`): Lists all deduplicated skills loaded from `~/.euler/skills` and other harnesses with their origin badge; `/skills <name> [task]` explicitly loads and runs a skill.
+  - `/context`: Prints current context occupancy vs total model context window (color-coded progress bar, `%`, used/total/free tokens, DeepSeek KV cache hit rate, per-category breakdown across system/summary/user/thinking/assistant/tools, and active compaction thresholds including the dynamic `>95%` hard limit).
+  - `/settings`: Opens an extensible bottom borderless settings menu directly below the bottom horizontal bar (`↑`/`↓` option, `←`/`→` or `Tab` value, `Enter` save, `Esc` cancel). Currently includes `auto-compact` (`true`/`false`, default `true`), `auto-compaction-context` (`500K` default; presets `100K`, `200K`, `300K`, `500K`, `750K`, `900K`), `enhanced-steps` (`5` default; presets `3`, `5`, `8`, `10`, `15`), and `enhanced-model` (`deepseek-flash` default; cycles available models).
+  - `/settings <option> <value>`: Shorthands for `auto-compact <true|false>`, `auto-compaction-context <value>`, `enhanced-steps <1..50>`, and `enhanced-model <model-id>`.
+  - `/new`: Saves the current session (if non-empty), resets the agent chain and transcript, clears screen/scrollback, and prints Euler's startup wordmark for a fresh session while preserving active model, thinking effort, view mode, and settings.
+  - `/resume`: Opens a bottom borderless session picker (`↑`/`↓` or `j`/`k` to browse saved sessions sorted newest-first, `Enter` to resume and flush restored transcript to native scrollback, `Esc` to cancel).
+  - `/resume <id-prefix>`: Shorthand to resume a saved session directly by ID or unambiguous prefix.
+  - `/quit` (aliases: `/q`, `/exit`): Save active session, clear live prompt chrome, and exit cleanly leaving conversation history in terminal scrollback.
+- **Keybindings:**
+  - `Enter`: Submit prompt / slash command, or **steer** at the next chain boundary when a turn is running
+  - `Up` / `Down`: Navigate prompt history (or picker/suggestion selection when open)
+  - Native mouse wheel / trackpad / terminal scrollbar: Scroll conversation history freely
+  - Native click-and-drag: Select & copy any text directly
+  - `Esc`: Cancel an in-progress turn/compaction or close `/model` / `/effort` / `/views` / `/settings` / `/resume` / `/` panel
+  - `/q` (or `/quit`, `/exit`): Save active session and exit (`Ctrl+C` does not quit the TUI)
+
+## Testing
+
+Run unit tests and static analysis:
+
+```bash
+go vet ./...
+go test -v ./...
+```
+
+Run the opt-in live multi-turn DeepSeek API integration test:
+
+```bash
+EULER_LIVE_TEST=1 go test -v ./internal/agent -run TestLiveDeepSeekEndToEnd
+```
+
+### Pending Manual / Live Tests
+- [ ] **Auto-compaction at 500K soft threshold & >95% hard safety ceiling (real-world session test):** Automated unit tests cover token usage tracking, `auto-compact` toggle (`true`/`false`), unconditional `>95%` forced compaction across model context sizes, cut-point preservation, iterative summary merging, `/context` output, `/settings` persistence, and `-------- compacted -------` rendering; end-to-end live testing in a real long-running session is pending user verification during actual harness work.
+
+## Maintainer Conventions
+- Always update `AGENTS.md` after adding tools, changing UI layout/keybindings, modifying model/provider behavior, or restructuring packages.
+- **Design Decisions Rule:** Always record meaningful architectural, library, UI, model, or protocol decisions as numbered entries in `doc/design.md` (with context, options considered, decision, rationale, and revisit criteria). When a previous decision is superseded or revised, update `doc/design.md` accordingly.
+- **Headless Mode Compatibility Rule:** Going forward, always keep headless mode (`euler -p "..."`, `--model`, `--effort`, `-s <id>`) fully working alongside every new feature or refactor. Headless `stdout` must emit Euler's final answer cleanly (keeping session ID, thinking/tool progress, and diagnostics on `stderr`), and headless sessions must remain fully interchangeable with TUI `/resume` and `-s <id>`.
+- Keep `go vet ./...` and `go test ./...` passing before finishing any change.

@@ -1,0 +1,181 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"euler/internal/agent"
+	"euler/internal/bgjob"
+	"euler/internal/config"
+	"euler/internal/headless"
+	"euler/internal/llm"
+	"euler/internal/session"
+	"euler/internal/settings"
+	"euler/internal/skills"
+	"euler/internal/termui"
+	"euler/internal/tui"
+)
+
+type cliOptions struct {
+	model     string
+	effort    string
+	prompt    string
+	promptSet bool
+	sessionID string
+}
+
+func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
+	var opts cliOptions
+	fs := flag.NewFlagSet("euler", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	fs.StringVar(&opts.model, "model", "", "Model ID (e.g. deepseek-flash or deepseek/deepseek-flash)")
+	fs.StringVar(&opts.model, "m", "", "Alias for --model")
+	fs.StringVar(&opts.effort, "effort", "", "Thinking effort (off, low, medium, high, xhigh, max)")
+	fs.StringVar(&opts.effort, "e", "", "Alias for --effort")
+	fs.StringVar(&opts.prompt, "prompt", "", "Run in headless mode with the given prompt (use '-' for stdin)")
+	fs.StringVar(&opts.prompt, "p", "", "Alias for --prompt")
+	fs.StringVar(&opts.sessionID, "session", "", "Resume an existing session by ID or unique prefix")
+	fs.StringVar(&opts.sessionID, "s", "", "Alias for --session")
+
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: euler [flags]")
+		fmt.Fprintln(stderr, "")
+		fmt.Fprintln(stderr, "Interactive TUI:")
+		fmt.Fprintln(stderr, "  euler")
+		fmt.Fprintln(stderr, "  euler --model deepseek/deepseek-v4-pro")
+		fmt.Fprintln(stderr, "  euler -s <session-id>")
+		fmt.Fprintln(stderr, "")
+		fmt.Fprintln(stderr, "Headless mode:")
+		fmt.Fprintln(stderr, "  euler -p \"summarize this repo\"")
+		fmt.Fprintln(stderr, "  euler --model deepseek/deepseek-flash -p \"check git status\"")
+		fmt.Fprintln(stderr, "  euler -s <session-id> -p \"follow-up question\"")
+		fmt.Fprintln(stderr, "")
+		fmt.Fprintln(stderr, "Flags:")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return cliOptions{}, err
+	}
+
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "p" || f.Name == "prompt" {
+			opts.promptSet = true
+		}
+	})
+
+	return opts, nil
+}
+
+func main() {
+	opts, err := parseCLI(os.Args[1:], os.Stderr)
+	if err != nil {
+		if err == flag.ErrHelp {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "euler: %v\n", err)
+		fmt.Fprintln(os.Stderr, "Hint: ensure DEEPSEEK_API_KEY is exported in your shell (e.g. source ~/.bashrc).")
+		os.Exit(1)
+	}
+
+	store, err := session.NewStore(cfg.SessionsDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "euler: session store init error: %v\n", err)
+		os.Exit(1)
+	}
+
+	settingsStore, err := settings.NewStore(cfg.SettingsPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "euler: settings store init error: %v\n", err)
+		os.Exit(1)
+	}
+	userSettings, err := settingsStore.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "euler: load settings warning: %v (using defaults)\n", err)
+		userSettings = settings.Default()
+	}
+
+	modelOverride := llm.NormalizeModelID(opts.model)
+	effortOverride := strings.TrimSpace(opts.effort)
+
+	activeModel := llm.NormalizeModelID(cfg.Model)
+	if modelOverride != "" {
+		activeModel = modelOverride
+	}
+	activeEffort := llm.NormalizeEffort(cfg.ThinkingEffort)
+	if effortOverride != "" {
+		activeEffort = llm.NormalizeEffort(effortOverride)
+	}
+
+	wd, _ := os.Getwd()
+	discoveredSkills := skills.DiscoverAll(wd, cfg.SkillsDir)
+	systemPrompt := cfg.SystemPrompt + skills.FormatForSystemPrompt(discoveredSkills)
+
+	client := llm.NewClient(cfg.BaseURL, cfg.APIKey, activeModel, activeEffort)
+	ag := agent.New(client, systemPrompt)
+	ag.SetCompactPrompt(cfg.CompactPrompt)
+	ag.SetEnhancedPrompt(cfg.EnhancedPrompt)
+	ag.SetAutoCompact(userSettings.AutoCompact, userSettings.AutoCompactTokens)
+	bgMgr := bgjob.NewManager("")
+	defer bgMgr.Close()
+	ag.SetBackgroundManager(bgMgr)
+
+	if opts.promptSet {
+		prompt := opts.prompt
+		if prompt == "-" {
+			data, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "euler: read stdin prompt: %v\n", err)
+				os.Exit(1)
+			}
+			prompt = string(data)
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		_, err := headless.Run(ctx, ag, store, headless.Options{
+			Prompt:         prompt,
+			SessionID:      opts.sessionID,
+			ModelOverride:  modelOverride,
+			EffortOverride: effortOverride,
+			WorkDir:        wd,
+			Stdout:         os.Stdout,
+			Stderr:         os.Stderr,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "euler: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	app := tui.New(ag, store, activeModel, activeEffort)
+	app.SetSettingsStore(settingsStore, userSettings)
+	app.SetSkills(discoveredSkills)
+	if strings.TrimSpace(opts.sessionID) != "" {
+		sess, err := store.Load(strings.TrimSpace(opts.sessionID))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "euler: resume session: %v\n", err)
+			os.Exit(1)
+		}
+		app.SetInitialSession(sess, modelOverride, effortOverride)
+	}
+
+	if err := termui.Run(app); err != nil {
+		fmt.Fprintf(os.Stderr, "euler: TUI error: %v\n", err)
+		os.Exit(1)
+	}
+}
