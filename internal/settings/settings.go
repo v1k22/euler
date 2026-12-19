@@ -49,6 +49,11 @@ type Settings struct {
 	// (.agents, Pi, Claude Code, Codex, OpenCode, Antigravity) in addition to
 	// ~/.euler/skills and .euler/skills (default false: Euler paths only).
 	ImportSkills bool `json:"import_skills"`
+
+	// DefaultModel remembers the last model explicitly selected by the user via /model
+	// so subsequent new sessions reuse it until changed (resumed sessions keep their
+	// own saved model and do not overwrite DefaultModel).
+	DefaultModel string `json:"default_model,omitempty"`
 }
 
 // Default returns Euler's default settings (auto-compact: true, 500K, view: default, enhanced: 5 steps / deepseek-flash, import-skills: false).
@@ -104,20 +109,16 @@ type Store struct {
 	path string
 }
 
-// DefaultPath returns $EULER_SETTINGS_FILE, else $XDG_DATA_HOME/euler/settings.json,
-// else ~/.local/share/euler/settings.json.
+// DefaultPath returns $EULER_SETTINGS_FILE if set, else ~/.euler/settings.json.
 func DefaultPath() (string, error) {
 	if custom := strings.TrimSpace(os.Getenv("EULER_SETTINGS_FILE")); custom != "" {
 		return custom, nil
-	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
-		return filepath.Join(xdg, "euler", "settings.json"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
-	return filepath.Join(home, ".local", "share", "euler", "settings.json"), nil
+	return filepath.Join(home, ".euler", "settings.json"), nil
 }
 
 // NewStore creates a settings store backed by path (or DefaultPath if empty).
@@ -155,6 +156,7 @@ func (s *Store) Load() (Settings, error) {
 		EnhancedSteps     *int    `json:"enhanced_steps"`
 		EnhancedModel     *string `json:"enhanced_model"`
 		ImportSkills      *bool   `json:"import_skills"`
+		DefaultModel      *string `json:"default_model"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfg, fmt.Errorf("decode settings: %w", err)
@@ -187,6 +189,9 @@ func (s *Store) Load() (Settings, error) {
 	if raw.ImportSkills != nil {
 		cfg.ImportSkills = *raw.ImportSkills
 	}
+	if raw.DefaultModel != nil {
+		cfg.DefaultModel = strings.TrimSpace(*raw.DefaultModel)
+	}
 	return cfg, nil
 }
 
@@ -200,6 +205,7 @@ func (s *Store) Save(cfg Settings) error {
 	if strings.TrimSpace(cfg.EnhancedModel) == "" {
 		cfg.EnhancedModel = DefaultEnhancedModel
 	}
+	cfg.DefaultModel = strings.TrimSpace(cfg.DefaultModel)
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create settings dir: %w", err)

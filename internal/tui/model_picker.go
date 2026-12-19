@@ -188,6 +188,7 @@ func (m *App) cyclePickerEffort(delta int) {
 }
 
 func (m *App) applyModelSelection(modelID, effort string, ctx *termui.Context) {
+	modelID = llm.NormalizeModelID(modelID)
 	effort = llm.NormalizeEffort(effort)
 	m.modelName = modelID
 	m.thinkingEffort = effort
@@ -196,6 +197,18 @@ func (m *App) applyModelSelection(modelID, effort string, ctx *termui.Context) {
 	m.agent.SetModel(modelID)
 	m.agent.SetThinkingEffort(effort)
 	m.syncModelContextWindow()
+
+	// Persist as sticky default model for future new sessions (never overwritten by /resume).
+	m.userSettings.DefaultModel = modelID
+	if m.settingsStore != nil {
+		if err := m.settingsStore.Save(m.userSettings); err != nil {
+			m.commitBlock(transcriptBlock{
+				kind: blockError,
+				text: fmt.Sprintf("failed to save default model: %v", err),
+			}, ctx)
+		}
+	}
+
 	m.commitBlock(transcriptBlock{
 		kind: blockSystem,
 		text: fmt.Sprintf("Switched model to %s (thinking: %s)", modelID, effort),

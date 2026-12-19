@@ -69,8 +69,8 @@ echo "list go files" | ./euler -p -
 | `EULER_MODEL` | No | `deepseek-flash` | Model ID to request (e.g., `deepseek-flash`, `deepseek-v4-pro`). Switchable at runtime via `/model`. |
 | `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
 | `EULER_AUTH_FILE` | No | `~/.euler/auth.json` | Optional path to override the `0600` JSON credential store written by `/login`. |
-| `EULER_SESSIONS_DIR` | No | `~/.local/share/euler/sessions` | Directory where JSON session files are persisted (also respects `$XDG_DATA_HOME/euler/sessions`). |
-| `EULER_SETTINGS_FILE` | No | `~/.local/share/euler/settings.json` | JSON file storing persistent `/settings` preferences (also respects `$XDG_DATA_HOME/euler/settings.json`). |
+| `EULER_SESSIONS_DIR` | No | `~/.euler/sessions` | Directory where JSON session files are persisted. |
+| `EULER_SETTINGS_FILE` | No | `~/.euler/settings.json` | JSON file storing persistent `/settings` preferences and sticky `default_model`. |
 | `EULER_SKILLS_DIR` | No | `~/.euler/skills` | Optional path to override Euler's primary global skills directory. |
 | `EULER_SYSTEM_PROMPT_FILE` | No | `prompt/system.md` | Optional path to override the system prompt file (checked in CWD, then next to the `euler` binary). |
 | `EULER_COMPACT_PROMPT_FILE` | No | `prompt/compact.md` | Optional path to override the auto-compaction prompt file (checked in CWD, then next to the `euler` binary). |
@@ -124,7 +124,7 @@ echo "list go files" | ./euler -p -
     │   ├── store.go           # Atomic JSON-per-session persistence (save, load, prefix match, list)
     │   └── store_test.go      # Unit tests for session store persistence and sorting
     ├── settings/
-    │   ├── settings.go        # Atomic JSON user settings (`auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`, `import-skills`)
+    │   ├── settings.go        # Atomic JSON user settings in ~/.euler/settings.json (`default_model`, `auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`, `import-skills`)
     │   └── settings_test.go   # Unit tests for settings defaults, save/load, view mode, enhanced settings, and parsing
     ├── skills/
     │   ├── skills.go          # Multi-harness SKILL.md discovery (~/.euler/skills + .agents/pi/claude/codex/opencode/antigravity), deduplication, & progressive-disclosure prompt formatter
@@ -200,7 +200,7 @@ A single Euler session is an append-only **chain**:
   - **Never kills an already-running `[tool call]`** (the active `bash` command completes and records its output).
   - **Steers at the clean post-tool-output boundary** (or immediately after `[final answer]` completes if steered during output): once tool output enters the chain, any remaining unstarted tool calls in the same batch receive a synthetic `"skipped: user steered the conversation"` tool result (preserving DeepSeek's `tool_calls` ↔ `tool` contract), the steering message is appended to the chain as a `user` message, and the next thinking step begins with the user's redirect.
 - **Auto-Compaction (`internal/agent/compact.go`):**
-  - Controlled by `/settings` options `auto-compact` (`true`/`false`, default `true`) and `auto-compaction-context` (default `500K`), persisted in `~/.local/share/euler/settings.json`.
+  - Controlled by `/settings` options `auto-compact` (`true`/`false`, default `true`) and `auto-compaction-context` (default `500K`), persisted in `~/.euler/settings.json`.
   - **Hard Safety Ceiling (`>95%` of model context window):** Even when `auto-compact` is set to `false` (to utilize the model's full context window), Euler unconditionally auto-compacts after the current run finishes once context exceeds `95%` of the active model's supported context window (`HardAutoCompactLimit()`).
   - Tracks real DeepSeek SSE token usage and KV cache hits (`stream_options.include_usage: true`, with a `chars/4` fallback estimate).
   - Once context reaches the active threshold, Euler **lets the current run finish completely** before compacting (and pauses background job wake-ups until compaction completes).
@@ -219,9 +219,11 @@ A single Euler session is an append-only **chain**:
 - If a turn errors or is cancelled mid-flight (`Esc`), the session chain rolls back to the last safe checkpoint (`safeLen` with no orphaned `tool_calls`) so subsequent prompts never hit orphaned `tool_calls` errors.
 
 ### Session Persistence
-- Sessions are persisted automatically after each completed turn (in both interactive TUI and headless `-p` mode) as atomic JSON files (`<YYYYMMDD-HHMMSS>-<8-hex>.json`, `0600`) under `~/.local/share/euler/sessions` (or `$XDG_DATA_HOME/euler/sessions` / `EULER_SESSIONS_DIR`).
+- All Euler state lives under `~/.euler/` (`auth.json`, `settings.json`, `sessions/`, `skills/`).
+- Sessions are persisted automatically after each completed turn (in both interactive TUI and headless `-p` mode) as atomic JSON files (`<YYYYMMDD-HHMMSS>-<8-hex>.json`, `0600`) under `~/.euler/sessions` (overridable via `EULER_SESSIONS_DIR`).
 - Empty sessions (no prompts sent) are not written to disk.
-- Each session file stores both the complete LLM `messages` history (preserving `reasoning_content` and `tool_calls`) and the TUI `blocks` transcript plus metadata (`id`, `title`, timestamps, `model`, `thinking_effort`, `turn_count`, `work_dir`).
+- Each session file stores both the complete LLM `messages` history (preserving `reasoning_content`, `reasoning_signature`, `tool_calls`, and `thought_signature`) and the TUI `blocks` transcript plus metadata (`id`, `title`, timestamps, `model`, `thinking_effort`, `turn_count`, `work_dir`).
+- **Sticky Default Model vs Per-Session Model:** Explicitly selecting a model via `/model` saves `default_model` in `~/.euler/settings.json` so subsequent new sessions (fresh `./euler`, `/new`, or headless `-p` without `--model`) reuse that model until changed (`--model` and `EULER_MODEL` still take precedence). Resuming a session (`/resume` or `-s <id>`) always restores that session's own saved model without overwriting `default_model`.
 - Sessions are fully interchangeable across modes: a session created in headless mode can be resumed with `euler -s <id> -p "..."`, `euler -s <id>` (interactive TUI), or `/resume` inside the TUI.
 - Resuming a session restores full LLM context, active model/thinking settings (unless overridden by `--model`/`--effort`), rendered transcript, and prompt recall history, and subsequent turns continue saving to that same session ID.
 

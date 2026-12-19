@@ -64,19 +64,16 @@ type Store struct {
 }
 
 // DefaultDir returns the default directory for storing Euler sessions:
-// $EULER_SESSIONS_DIR, else $XDG_DATA_HOME/euler/sessions, else ~/.local/share/euler/sessions.
+// $EULER_SESSIONS_DIR if set, else ~/.euler/sessions.
 func DefaultDir() (string, error) {
 	if custom := strings.TrimSpace(os.Getenv("EULER_SESSIONS_DIR")); custom != "" {
 		return custom, nil
-	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
-		return filepath.Join(xdg, "euler", "sessions"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
-	return filepath.Join(home, ".local", "share", "euler", "sessions"), nil
+	return filepath.Join(home, ".euler", "sessions"), nil
 }
 
 // NewStore creates a Store backed by dir (creating the directory on first save).

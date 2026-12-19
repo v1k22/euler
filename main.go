@@ -125,9 +125,14 @@ func main() {
 	effortOverride := strings.TrimSpace(opts.effort)
 
 	activeModel := llm.NormalizeModelID(cfg.Model)
-	if modelOverride != "" {
+	switch {
+	case modelOverride != "":
 		activeModel = modelOverride
-	} else if !cfg.ModelFromEnv && apiKey == "" && opencodeKey != "" {
+	case cfg.ModelFromEnv:
+		activeModel = llm.NormalizeModelID(cfg.Model)
+	case strings.TrimSpace(userSettings.DefaultModel) != "":
+		activeModel = llm.NormalizeModelID(userSettings.DefaultModel)
+	case apiKey == "" && opencodeKey != "":
 		activeModel = "opencode-go/deepseek-v4.1-flash"
 	}
 	activeEffort := llm.NormalizeEffort(cfg.ThinkingEffort)
@@ -157,7 +162,11 @@ func main() {
 	ag.SetBackgroundManager(bgMgr)
 
 	if opts.promptSet {
-		if !ag.HasAPIKey() {
+		hasKey := ag.HasAPIKey()
+		if strings.TrimSpace(opts.sessionID) != "" {
+			hasKey = ag.HasAnyAPIKey()
+		}
+		if !hasKey {
 			prov, _ := llm.SplitModelRef(activeModel)
 			fmt.Fprintf(os.Stderr, "euler: no %s API key configured (run `./euler` and use /login %s, or export DEEPSEEK_API_KEY / OPENCODE_API_KEY)\n", prov, prov)
 			os.Exit(1)

@@ -1501,3 +1501,76 @@ func TestPromptBarWordWrapsAndExpandsHorizontalBars(t *testing.T) {
 		t.Fatalf("expected both beginning and end of prompt visible across wrapped lines\ninput:\n%s", inputBlock)
 	}
 }
+
+func TestStickyDefaultModelAcrossNewAndResume(t *testing.T) {
+	dir := t.TempDir()
+	sessStore, err := session.NewStore(filepath.Join(dir, "sessions"))
+	if err != nil {
+		t.Fatalf("NewStore sessions: %v", err)
+	}
+	settingsStore, err := settings.NewStore(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatalf("NewStore settings: %v", err)
+	}
+
+	// Pre-save an older session that used deepseek-flash.
+	oldSess := session.Session{
+		ID:             "20261219-010000-aaaaaaaa",
+		Title:          "Old DeepSeek session",
+		CreatedAt:      time.Now().Add(-time.Hour),
+		UpdatedAt:      time.Now().Add(-time.Hour),
+		Model:          "deepseek-flash",
+		ThinkingEffort: "high",
+		TurnCount:      1,
+		Messages: []llm.Message{
+			{Role: "system", Content: "You are Euler."},
+			{Role: "user", Content: "hi"},
+			{Role: "assistant", Content: "hello"},
+		},
+	}
+	if err := sessStore.Save(oldSess); err != nil {
+		t.Fatalf("Save oldSess: %v", err)
+	}
+
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, sessStore, "deepseek-flash", "high")
+	app.SetSettingsStore(settingsStore, settings.Default())
+	ctx := termui.NewTestContext(80, 24)
+	app.OnResize(80, 24, ctx)
+
+	// 1. User selects a model in a new session -> persisted to ~/.euler/settings.json as DefaultModel.
+	app.input.SetValue("/model opencode-go/claude-haiku-5-5")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.modelName != "opencode-go/claude-haiku-5-5" || ag.Model() != "opencode-go/claude-haiku-5-5" {
+		t.Fatalf("expected active model opencode-go/claude-haiku-5-5, got app=%q ag=%q", app.modelName, ag.Model())
+	}
+	saved, err := settingsStore.Load()
+	if err != nil {
+		t.Fatalf("Load settings: %v", err)
+	}
+	if saved.DefaultModel != "opencode-go/claude-haiku-5-5" {
+		t.Fatalf("settings.DefaultModel = %q, want opencode-go/claude-haiku-5-5", saved.DefaultModel)
+	}
+
+	// 2. Resuming an older session restores that session's model (deepseek-flash),
+	//    without overwriting the sticky DefaultModel in settings.json.
+	app.input.SetValue("/resume " + oldSess.ID)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.modelName != "deepseek-flash" || ag.Model() != "deepseek-flash" {
+		t.Fatalf("expected resumed session model deepseek-flash, got app=%q ag=%q", app.modelName, ag.Model())
+	}
+	saved, err = settingsStore.Load()
+	if err != nil {
+		t.Fatalf("Load settings after resume: %v", err)
+	}
+	if saved.DefaultModel != "opencode-go/claude-haiku-5-5" {
+		t.Fatalf("resume must not overwrite settings.DefaultModel, got %q", saved.DefaultModel)
+	}
+
+	// 3. Creating a new session via /new returns to the sticky DefaultModel (opencode-go/claude-haiku-5-5).
+	app.input.SetValue("/new")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.modelName != "opencode-go/claude-haiku-5-5" || ag.Model() != "opencode-go/claude-haiku-5-5" {
+		t.Fatalf("expected /new to restore sticky default model opencode-go/claude-haiku-5-5, got app=%q ag=%q", app.modelName, ag.Model())
+	}
+}

@@ -296,3 +296,23 @@ This document records numbered architectural and technical design decisions for 
   - Add `OpenCode Go` (`opencode-go`, `OPENCODE_API_KEY`) to `internal/auth`, `internal/config`, `main.go`, and TUI `/login` & `/logout`.
 - **Rationale:** Clean separation of protocol adapters in `internal/llm`, unlocks all 30 OpenCode Go chat models (32 total with DeepSeek direct) with full streaming reasoning, `bash` tool calling, cache token accounting, and session persistence, zero breaking changes to DeepSeek or existing sessions, and identical behavior in interactive TUI and headless (`-p`) modes.
 - **Revisit If:** We later add direct first-party Anthropic, OpenAI, or Google provider entries in `/login` (all 4 wire adapters are already reusable as-is!).
+
+---
+
+## Decision 019: Unified `~/.euler/` State Directory & Sticky `default_model` for New Sessions
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** Euler previously split persisted user state across `~/.euler/` (`auth.json`, `skills/`) and `~/.local/share/euler/` (`settings.json`, `sessions/`). Additionally, switching models via `/model` persisted to the active session file, but starting a fresh `./euler` process reset back to `deepseek-flash` instead of remembering the user's last-selected model.
+- **Decision:**
+  - Unify all Euler state under `~/.euler/`:
+    - `~/.euler/auth.json` (`EULER_AUTH_FILE`)
+    - `~/.euler/settings.json` (`EULER_SETTINGS_FILE`)
+    - `~/.euler/sessions/` (`EULER_SESSIONS_DIR`)
+    - `~/.euler/skills/` (`EULER_SKILLS_DIR`)
+  - Add `default_model` (`Settings.DefaultModel`) to `~/.euler/settings.json`:
+    - Updated whenever the user explicitly selects a model via `/model` (picker or `/model <id>`).
+    - Applied automatically to every **new session** (fresh `./euler` launch, headless `-p` without `--model`/`-s`, and `/new`), with precedence: `--model` flag → `EULER_MODEL` env var → `settings.json` `default_model` → built-in fallback.
+    - **Isolated from `/resume` / `-s`:** Resuming an existing session always restores that session's own saved model (and syncs its context window) without overwriting `default_model`, so subsequent new sessions continue using the user's sticky model.
+- **Rationale:** Single predictable `~/.euler/` home directory for all Euler data, seamless sticky model choice across new sessions, and zero leakage between resumed historical sessions and new sessions.
+- **Revisit If:** We later add per-project `.euler/settings.json` overrides or sticky thinking effort.

@@ -28,6 +28,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 	cfg.EnhancedSteps = 3
 	cfg.EnhancedModel = "deepseek-v4-pro"
 	cfg.ImportSkills = true
+	cfg.DefaultModel = "opencode-go/claude-haiku-5-5"
 	if err := store.Save(cfg); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -36,7 +37,8 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	if reloaded.AutoCompact || reloaded.AutoCompactTokens != 300_000 || reloaded.ViewMode != "expanded" ||
-		reloaded.EnhancedSteps != 3 || reloaded.EnhancedModel != "deepseek-v4-pro" || !reloaded.ImportSkills {
+		reloaded.EnhancedSteps != 3 || reloaded.EnhancedModel != "deepseek-v4-pro" || !reloaded.ImportSkills ||
+		reloaded.DefaultModel != "opencode-go/claude-haiku-5-5" {
 		t.Fatalf("reloaded = %+v", reloaded)
 	}
 
@@ -83,5 +85,20 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 	}
 	if FormatTokensCompact(1_048_576) != "1.0M" || FormatTokensCompact(12_400) != "12.4K" {
 		t.Errorf("unexpected FormatTokensCompact outputs: %q %q", FormatTokensCompact(1_048_576), FormatTokensCompact(12_400))
+	}
+}
+
+func TestDefaultPathUsesDotEuler(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("EULER_SETTINGS_FILE", "")
+
+	got, err := DefaultPath()
+	if err != nil {
+		t.Fatalf("DefaultPath: %v", err)
+	}
+	want := filepath.Join(home, ".euler", "settings.json")
+	if got != want {
+		t.Fatalf("DefaultPath() = %q, want %q", got, want)
 	}
 }

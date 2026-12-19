@@ -246,6 +246,17 @@ func (m *App) handleNewCommand(ctx *termui.Context) {
 		m.agent.SetSessionID("")
 	}
 
+	// Restore sticky default model for the new session (so resuming an older session
+	// with a different model does not leak into subsequent new sessions).
+	if defModel := llm.NormalizeModelID(m.userSettings.DefaultModel); defModel != "" && defModel != m.modelName {
+		m.modelName = defModel
+		m.models = ensureModelInList(m.models, defModel)
+		if m.agent != nil {
+			m.agent.SetModel(defModel)
+		}
+		m.syncModelContextWindow()
+	}
+
 	m.sessionID = ""
 	m.sessionTitle = ""
 	m.sessionCreatedAt = time.Time{}
@@ -394,6 +405,7 @@ func (m *App) applyResumedSession(sess session.Session, ctx *termui.Context) {
 		m.modelName = sess.Model
 		m.agent.SetModel(sess.Model)
 		m.models = ensureModelInList(m.models, sess.Model)
+		m.syncModelContextWindow()
 	}
 	if sess.ThinkingEffort != "" {
 		norm := llm.NormalizeEffort(sess.ThinkingEffort)

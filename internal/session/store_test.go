@@ -1,6 +1,7 @@
 package session
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -95,5 +96,20 @@ func TestStoreSaveLoadListAndPrefixMatch(t *testing.T) {
 	// Reject path traversal IDs.
 	if _, err := store.Load("../evil"); err == nil {
 		t.Fatal("expected error for invalid session id")
+	}
+}
+
+func TestDefaultDirUsesDotEuler(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("EULER_SESSIONS_DIR", "")
+
+	got, err := DefaultDir()
+	if err != nil {
+		t.Fatalf("DefaultDir: %v", err)
+	}
+	want := filepath.Join(home, ".euler", "sessions")
+	if got != want {
+		t.Fatalf("DefaultDir() = %q, want %q", got, want)
 	}
 }

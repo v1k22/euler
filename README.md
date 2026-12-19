@@ -26,7 +26,7 @@ Euler runs on a custom inline differential terminal UI (`internal/termui`) with 
 - **Easy Onboarding (`/login` & `/logout`)** — Launch without any environment variables, run `/login`, select DeepSeek or OpenCode Go, paste your API key into a masked prompt (`0600` saved to `~/.euler/auth.json`), and verify live via `GET /models`.
 - **Auto-Compaction & `/context`** — Real DeepSeek SSE token & KV cache hit tracking, configurable soft threshold (`auto-compaction-context`, `500K` default) + `auto-compact` toggle, and an unconditional `>95%` model-window safety ceiling.
 - **Skills (`SKILL.md`)** — Progressive-disclosure skills loaded from `~/.euler/skills` and `.euler/skills` by default, with optional cross-harness import (`/settings import-skills true`) across `.agents`, Pi, Claude Code, Codex, OpenCode, and Antigravity.
-- **Interchangeable Sessions & Headless Mode (`-p`, `-s`)** — Sessions persist atomically to `~/.local/share/euler/sessions` and resume seamlessly across TUI (`/resume`, `-s`) and headless (`-p`) runs.
+- **Interchangeable Sessions & Headless Mode (`-p`, `-s`)** — All state lives under `~/.euler/` (`auth.json`, `settings.json`, `sessions/`, `skills/`). Selecting a model via `/model` sticks across new sessions, while resumed sessions (`/resume`, `-s`) preserve their own saved model seamlessly across TUI and headless (`-p`) runs.
 
 ## Quick Start
 
@@ -100,8 +100,8 @@ echo "list go files" | ./euler -p -
 | `EULER_THINKING` | `high` | Default thinking effort (`off`..`max`). |
 | `EULER_AUTH_FILE` | `~/.euler/auth.json` | Override credential store path. |
 | `EULER_SKILLS_DIR` | `~/.euler/skills` | Override primary global skills directory. |
-| `EULER_SESSIONS_DIR` | `~/.local/share/euler/sessions` | Session JSON directory (also respects `$XDG_DATA_HOME`). |
-| `EULER_SETTINGS_FILE` | `~/.local/share/euler/settings.json` | Persistent settings file (also respects `$XDG_DATA_HOME`). |
+| `EULER_SESSIONS_DIR` | `~/.euler/sessions` | Session JSON directory. |
+| `EULER_SETTINGS_FILE` | `~/.euler/settings.json` | Persistent settings file (including sticky `default_model`). |
 | `EULER_SYSTEM_PROMPT_FILE` | `prompt/system.md` | Override editable system prompt Markdown file. |
 | `EULER_COMPACT_PROMPT_FILE` | `prompt/compact.md` | Override editable auto-compaction prompt file. |
 | `EULER_ENHANCED_PROMPT_FILE` | `prompt/enhanced.md` | Override editable Enhanced-view summary prompt file. |
