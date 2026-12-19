@@ -15,6 +15,7 @@ import (
 const (
 	DefaultName = "default"
 	BatmanName  = "batman"
+	IronManName = "iron-man"
 )
 
 // ColorSpec represents either a single fixed hex/ANSI color string ("#FACC15")
@@ -265,11 +266,43 @@ func BatmanTheme() Theme {
 	}
 }
 
+// IronManTheme returns a Stark armor-inspired dark palette: crisp white & gray
+// common text paired with gold yellow and soft crimson (#F4A9A9) highlights.
+func IronManTheme() Theme {
+	return Theme{
+		Name:         IronManName,
+		Description:  "White & gray dark palette with gold yellow and #F4A9A9 highlights",
+		Mode:         "dark",
+		User:         Fixed("#F9FAFB"),
+		Accent:       Fixed("#F4A9A9"),
+		BarActive:    Fixed("#52525B"),
+		BarInactive:  Fixed("#27272A"),
+		Muted:        Fixed("#A1A1AA"),
+		Subtle:       Fixed("#71717A"),
+		Tool:         Fixed("#FACC15"),
+		Success:      Fixed("#FACC15"),
+		AnswerHeader: Fixed("#F4A9A9"),
+		Error:        Fixed("#EF4444"),
+		Answer:       Fixed("#D4D4D8"),
+		EnhancedStar: Fixed("#FACC15"),
+		InlineCode:   Fixed("#F4A9A9"),
+		Heading:      Fixed("#FFFFFF"),
+		Wordmark: []ColorSpec{
+			Fixed("#F4A9A9"),
+			Fixed("#FACC15"),
+			Fixed("#F9FAFB"),
+			Fixed("#D4D4D8"),
+			Fixed("#9CA3AF"),
+		},
+	}
+}
+
 // Builtins returns all built-in themes in preferred display order.
 func Builtins() []Theme {
 	return []Theme{
 		DefaultTheme(),
 		BatmanTheme(),
+		IronManTheme(),
 	}
 }
 

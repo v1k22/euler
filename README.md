@@ -83,7 +83,7 @@ echo "list go files" | ./euler -p -
 | `/views [mode]` | `/view` | 4-stop inner-chain view slider (`Enhanced`, `minimalistic`, `default`, `expanded`). |
 | `/skills [name [task]]` | `/skill` | List discovered skills or explicitly invoke a skill. |
 | `/context` | — | Show occupied vs total context window, KV cache hit rate, and token breakdown. |
-| `/settings [key val]` | — | Configure `auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`, `import-skills`, and `themes` (`default`, `batman`, or `~/.euler/themes/*.json`). |
+| `/settings [key val]` | — | Configure `auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`, `import-skills`, and `themes` (`default`, `batman`, `iron-man`, or `~/.euler/themes/*.json`). |
 | `/new` | — | Save the current session and start a clean new session. |
 | `/resume [id-prefix]` | — | Browse and resume a previous session. |
 | `/quit` | `/q`, `/exit` | Save active session and exit (`Ctrl+C` does not quit the TUI). |
@@ -102,7 +102,7 @@ echo "list go files" | ./euler -p -
 | `EULER_SKILLS_DIR` | `~/.euler/skills` | Override primary global skills directory. |
 | `EULER_SESSIONS_DIR` | `~/.euler/sessions` | Session JSON directory. |
 | `EULER_SETTINGS_FILE` | `~/.euler/settings.json` | Persistent settings file (including sticky `default_model` and active `theme`). |
-| `EULER_THEMES_DIR` | `~/.euler/themes` | Editable JSON theme directory (`default.json`, `batman.json`, and custom `*.json`). |
+| `EULER_THEMES_DIR` | `~/.euler/themes` | Editable JSON theme directory (`default.json`, `batman.json`, `iron-man.json`, and custom `*.json`). |
 | `EULER_SYSTEM_PROMPT_FILE` | `prompt/system.md` | Override editable system prompt Markdown file. |
 | `EULER_COMPACT_PROMPT_FILE` | `prompt/compact.md` | Override editable auto-compaction prompt file. |
 | `EULER_ENHANCED_PROMPT_FILE` | `prompt/enhanced.md` | Override editable Enhanced-view summary prompt file. |

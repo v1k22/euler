@@ -554,7 +554,7 @@ func (m *App) renderSettingsPicker() string {
 
 func renderThemeSwatches(t theme.Theme) string {
 	mode := theme.NormalizeMode(t.Mode)
-	colors := []theme.ColorSpec{t.User, t.Accent, t.AnswerHeader, t.Answer}
+	colors := []theme.ColorSpec{t.User, t.Accent, t.Tool, t.AnswerHeader}
 	parts := make([]string, 0, len(colors))
 	for _, c := range colors {
 		parts = append(parts, lipgloss.NewStyle().Foreground(c.TerminalColor(mode)).Render("■"))

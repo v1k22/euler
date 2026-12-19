@@ -41,8 +41,8 @@ func TestEnsureBuiltinFilesListAndCustomOverride(t *testing.T) {
 		t.Fatalf("EnsureBuiltinFiles: %v", err)
 	}
 
-	// Both default.json and batman.json should be materialized for easy user editing.
-	for _, name := range []string{"default.json", "batman.json"} {
+	// Built-in theme JSON files should be materialized for easy user editing.
+	for _, name := range []string{"default.json", "batman.json", "iron-man.json"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatalf("expected %s to exist: %v", name, err)
 		}
@@ -79,8 +79,16 @@ func TestEnsureBuiltinFilesListAndCustomOverride(t *testing.T) {
 		t.Fatalf("expected custom theme merged with default fallback, got %+v", loadedCustom)
 	}
 
+	loadedIronMan, err := Load(dir, "iron-man")
+	if err != nil {
+		t.Fatalf("Load iron-man: %v", err)
+	}
+	if loadedIronMan.Accent.Dark != "#F4A9A9" || loadedIronMan.EnhancedStar.Dark != "#FACC15" {
+		t.Fatalf("unexpected iron-man highlights: accent=%+v star=%+v", loadedIronMan.Accent, loadedIronMan.EnhancedStar)
+	}
+
 	list := List(dir)
-	if len(list) != 3 || list[0].Name != "default" || list[1].Name != "batman" || list[2].Name != "gotham-custom" {
+	if len(list) != 4 || list[0].Name != "default" || list[1].Name != "batman" || list[2].Name != "iron-man" || list[3].Name != "gotham-custom" {
 		t.Fatalf("unexpected theme list order: %+v", list)
 	}
 }
