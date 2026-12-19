@@ -76,8 +76,8 @@ echo "list go files" | ./euler -p -
 
 | Command | Alias | Description |
 | --- | --- | --- |
-| `/login [provider]` | — | Configure and verify provider API key (DeepSeek, saved to `~/.euler/auth.json`). |
-| `/logout [provider]` | — | Remove stored provider API key from `~/.euler/auth.json`. |
+| `/login [provider]` | — | Configure provider credentials (`deepseek` / `opencode-go` API keys in `~/.euler/auth.json`, or `chatgpt` Plus/Pro OAuth in `~/.euler/chatgpt/`). |
+| `/logout [provider]` | — | Remove stored API key or revoke ChatGPT OAuth refresh token. |
 | `/model [id [effort]]` | — | Searchable bottom model & thinking picker. |
 | `/effort [level]` | — | 6-stop thinking effort slider (`off`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/views [mode]` | `/view` | 4-stop inner-chain view slider (`Enhanced`, `minimalistic`, `default`, `expanded`). |
@@ -99,6 +99,7 @@ echo "list go files" | ./euler -p -
 | `EULER_MODEL` | `deepseek-flash` | Default model ID. |
 | `EULER_THINKING` | `high` | Default thinking effort (`off`..`max`). |
 | `EULER_AUTH_FILE` | `~/.euler/auth.json` | Override credential store path. |
+| `EULER_CHATGPT_DIR` | `~/.euler/chatgpt` | Override ChatGPT Plus/Pro OAuth profile directory (`0700`/`0600`). |
 | `EULER_SKILLS_DIR` | `~/.euler/skills` | Override primary global skills directory. |
 | `EULER_SESSIONS_DIR` | `~/.euler/sessions` | Session JSON directory. |
 | `EULER_SETTINGS_FILE` | `~/.euler/settings.json` | Persistent settings file (including sticky `default_model` and active `theme`). |

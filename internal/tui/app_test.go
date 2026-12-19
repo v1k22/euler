@@ -1785,3 +1785,19 @@ func TestFooterDisplaysAndPersistsSessionCost(t *testing.T) {
 		t.Fatalf("expected $0.042 restored after /resume:\n%s", view)
 	}
 }
+
+func TestLoginPickerListsChatGPTOAuthProvider(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(100, 24)
+	app.OnResize(100, 24, ctx)
+
+	app.input.SetValue("/login")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	view := xansi.Strip(app.View())
+	for _, want := range []string{"DeepSeek", "OpenCode Go", "ChatGPT (Plus / Pro)", "(OAuth)"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in /login picker:\n%s", want, view)
+		}
+	}
+}

@@ -1,15 +1,20 @@
 package llm
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
 
 const (
 	ProviderDeepSeek   = "deepseek"
 	ProviderOpenCodeGo = "opencode-go"
+	ProviderChatGPT    = "chatgpt"
 
 	DefaultDeepSeekBaseURL            = "https://api.deepseek.com"
 	DefaultOpenCodeGoBaseURL          = "https://opencode.ai/inference/go/openai/v1"
 	DefaultOpenCodeGoAnthropicBaseURL = "https://opencode.ai/inference/go/anthropic/v1"
 	DefaultOpenCodeGoGoogleBaseURL    = "https://opencode.ai/inference/go/google/v1beta"
+	DefaultChatGPTBaseURL             = "https://api.openai.com/v1"
 
 	// Wire protocol identifiers advertised by OpenCode Go /models and used for adapter dispatch.
 	APIChatCompletions   = "chat-completions"
@@ -24,8 +29,23 @@ type ProviderConfig struct {
 	Name           string
 	BaseURL        string
 	APIKey         string
+	DefaultAPI     string // optional default wire protocol (e.g. APIOpenAIResponses)
+	DisableStore   bool   // sends store=false on Responses API requests (required by ChatGPT OAuth)
 	ExtraHeaders   map[string]string
-	RequireSession bool // sends x-opencode-session header for routing & KV affinity
+	RequireSession bool                                           // sends x-opencode-session header for routing & KV affinity
+	HasAuth        func() bool                                    // optional non-network readiness check for dynamic OAuth providers
+	TokenSource    func(ctx context.Context) (string, error)      // optional dynamic Bearer token provider (e.g. OAuth auto-refresh)
+	ListModelsFunc func(ctx context.Context) ([]ModelInfo, error) // optional custom model catalog loader
+}
+
+func (p ProviderConfig) isAuthenticated() bool {
+	if p.APIKey != "" {
+		return true
+	}
+	if p.HasAuth != nil {
+		return p.HasAuth()
+	}
+	return false
 }
 
 // ModelRoute specifies the wire API protocol and endpoint base URL for a model.

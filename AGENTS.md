@@ -69,6 +69,7 @@ echo "list go files" | ./euler -p -
 | `EULER_MODEL` | No | `deepseek-flash` | Model ID to request (e.g., `deepseek-flash`, `deepseek-v4-pro`). Switchable at runtime via `/model`. |
 | `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
 | `EULER_AUTH_FILE` | No | `~/.euler/auth.json` | Optional path to override the `0600` JSON credential store written by `/login`. |
+| `EULER_CHATGPT_DIR` | No | `~/.euler/chatgpt` | Directory storing private `0700`/`0600` Sign-in-with-ChatGPT OAuth profile & rotated refresh tokens. |
 | `EULER_SESSIONS_DIR` | No | `~/.euler/sessions` | Directory where JSON session files are persisted. |
 | `EULER_SETTINGS_FILE` | No | `~/.euler/settings.json` | JSON file storing persistent `/settings` preferences, sticky `default_model`, and active `theme`. |
 | `EULER_THEMES_DIR` | No | `~/.euler/themes` | Directory storing editable JSON color themes (`default`, `plain`, `batman`, `iron-man`, `spider-man`, `hulk`, `black-panther`, `superman`, `captain-america`, `wonder-woman`, plus any custom `*.json`). |
@@ -96,13 +97,19 @@ echo "list go files" | ./euler -p -
     ├── auth/
     │   ├── store.go           # Atomic 0600 JSON credential store (~/.euler/auth.json) & env fallback resolver
     │   └── store_test.go      # Unit tests for credential save, 0600 perms, masking, env fallback, & delete
+    ├── chatgpt/
+    │   ├── login.go           # OpenAI SIWC OAuth 2.0 PKCE + OIDC dynamic registration, refresh, & logout (loopback + SSH paste)
+    │   ├── store.go           # Private ~/.euler/chatgpt/ profile store (`0700`/`0600`, flock locking, UUID host-id)
+    │   ├── api.go             # ChatGPT Plus/Pro `/v1/models` catalog & Responses helper
+    │   ├── storage_*.go       # Platform credential protection (Unix 0700 non-symlink check / Windows DPAPI)
+    │   └── login_test.go      # Simulated OIDC/OAuth/PKCE/refresh/revocation & remote SSH callback tests
     ├── config/
     │   ├── config.go          # Env config loader & runtime prompt/system.md loader
     │   └── config_test.go     # Unit tests for prompt/system.md and env override loading
     ├── llm/
     │   ├── types.go                 # Request/response, tool schema, reasoning/thought signatures, usage/cache, & SSE types
     │   ├── cost.go                  # Per-model USD pricing parser (live /models + fallbacks), tiered cost calculator, & `$0.000` formatter
-    │   ├── provider.go              # Multi-provider registry (`deepseek`, `opencode-go`), model routing, & fallbacks
+    │   ├── provider.go              # Multi-provider registry (`deepseek`, `opencode-go`, `chatgpt`), dynamic OAuth hooks, & routing
     │   ├── client.go                # Multi-provider client, dynamic `GET /models` route cache, & protocol dispatcher
     │   ├── api_chat_completions.go  # OpenAI / DeepSeek Chat Completions SSE wire adapter
     │   ├── api_anthropic.go         # Anthropic Messages SSE wire adapter (Claude adaptive thinking, Qwen/MiniMax budgets, tool_use)
@@ -213,10 +220,10 @@ A single Euler session is an append-only **chain**:
   - Summarizes older messages using `prompt/compact.md` (merging `<previous-summary>` iteratively when present), preserves ~20K recent tokens starting on a clean `user` boundary, persists the compacted chain, and renders a single line in the TUI: `-------- compacted -------` (and on `stderr` in headless mode).
 
 ### Multi-Provider & Multi-Protocol Integration
-- Supports both **DeepSeek** direct (`deepseek-flash`, `deepseek-v4-pro`) and **OpenCode Go** (all 30 `opencode-go/<model>` chat models, 32 total across both providers) via 4 isolated wire-protocol SSE adapters in `internal/llm`:
+- Supports **DeepSeek** direct (`deepseek-flash`, `deepseek-v4-pro`), **OpenCode Go** (all 30 `opencode-go/<model>` chat models), and **ChatGPT Plus / Pro OAuth** (`chatgpt/<slug>` via OpenAI's official Sign in with ChatGPT OAuth 2.0 + OIDC Dynamic Client Registration) across 4 isolated wire-protocol SSE adapters in `internal/llm`:
   - **OpenAI Chat Completions (`api_chat_completions.go`):** DeepSeek direct + 18 OpenCode Go models (`deepseek-v4.1-flash`, `deepseek-v4-pro`, `glm-5.4`, `kimi-k3.1-pro`, `minimax-m4`, etc.).
   - **Anthropic Messages (`api_anthropic.go`):** 6 OpenCode Go models (`claude-haiku-5-5`, `qwen4-max`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `minimax-m3`).
-  - **OpenAI Responses (`api_responses.go`):** 5 OpenCode Go models (`gpt-6-luna`, `gpt-5.6-luna`, `grok-4.7`, `muse-ember-1.1`, `subq-savant-1.4-free`).
+  - **OpenAI Responses (`api_responses.go`):** ChatGPT Plus/Pro OAuth (`chatgpt/*` with `store: false` and auto-refreshing Bearer tokens) + 5 OpenCode Go models (`gpt-6-luna`, `gpt-5.6-luna`, `grok-4.7`, `muse-ember-1.1`, `subq-savant-1.4-free`).
   - **Google Gemini `generate-content` (`api_google.go`):** `gemini-4-argon` (`streamGenerateContent?alt=sse` with `thoughtSignature` preservation).
 - Default model is `deepseek-flash` (or `opencode-go/deepseek-v4.1-flash` if only `OPENCODE_API_KEY` is configured) with default thinking effort `high`.
 - Supported thinking effort levels: `off`, `low`, `medium`, `high`, `xhigh`, `max`, mapped natively per protocol (DeepSeek `thinking` + `reasoning_effort`, Claude adaptive thinking + `output_config.effort`, non-Claude Anthropic `budget_tokens`, OpenAI Responses `reasoning.{effort,summary}`, Gemini `thinkingConfig.thinkingLevel`). OpenCode Go requests automatically attach `x-opencode-client: euler` and the active session ID in `x-opencode-session` for routing & KV affinity.
@@ -225,7 +232,7 @@ A single Euler session is an append-only **chain**:
 - If a turn errors or is cancelled mid-flight (`Esc`), the session chain rolls back to the last safe checkpoint (`safeLen` with no orphaned `tool_calls`) so subsequent prompts never hit orphaned `tool_calls` errors.
 
 ### Session Persistence
-- All Euler state lives under `~/.euler/` (`auth.json`, `settings.json`, `sessions/`, `skills/`, `themes/`).
+- All Euler state lives under `~/.euler/` (`auth.json`, `chatgpt/`, `settings.json`, `sessions/`, `skills/`, `themes/`).
 - Sessions are persisted automatically after each completed turn (in both interactive TUI and headless `-p` mode) as atomic JSON files (`<YYYYMMDD-HHMMSS>-<8-hex>.json`, `0600`) under `~/.euler/sessions` (overridable via `EULER_SESSIONS_DIR`).
 - Empty sessions (no prompts sent) are not written to disk.
 - Each session file stores both the complete LLM `messages` history (preserving `reasoning_content`, `reasoning_signature`, `tool_calls`, and `thought_signature`) and the TUI `blocks` transcript plus metadata (`id`, `title`, timestamps, `model`, `thinking_effort`, `turn_count`, `work_dir`).
@@ -249,8 +256,8 @@ Built on Euler's custom inline differential engine (`internal/termui`) with `lip
     - `Enhanced`: AI-narrated 1-line first-person status updates (`✦ <summary>`). Applies to turns started while `Enhanced` is active (earlier turns without saved summaries fall back cleanly to `default`). Every `N` inner-chain steps (default `5`, configurable via `/settings enhanced-steps`), Euler fires a non-blocking background LLM call on `enhanced-model` (default `deepseek-flash`, configurable via `/settings enhanced-model`) with **thinking off** (`prompt/enhanced.md`) using the user's prompt + batch steps + prior updates. While steps run, shows the live minimalistic spinner line beneath committed `✦` lines; if the final answer arrives before a full batch finishes, Euler queues the final answer (`Summarizing...`), flushes all `✦` summaries in strict order, and then prints the final `Euler` answer. Summaries persist inline in session JSON (`enhanced_summary` blocks) alongside all raw steps, so `/resume` restores them with zero redundant API calls and switching to `default`/`minimalistic`/`expanded` stays 100% lossless.
 - **Slash Commands & Bottom Panels (all borderless below the bottom horizontal bar):**
   - Typing `/` opens a borderless auto-suggest list directly below the bottom horizontal prompt bar filtered by prefix and aliases (`↑`/`↓` to navigate, `Tab` to autocomplete, `Enter` to complete & run, `Esc` to dismiss).
-  - `/login` (and `/login deepseek`): Opens a borderless bottom provider login picker (showing `✓ auth.json`, `✓ env: DEEPSEEK_API_KEY`, or `• not configured`), then prompts for the API key with masked input (`••••`), saves it atomically (`0600`) to `~/.euler/auth.json`, and verifies it live via `GET /models`. Euler can start without `DEEPSEEK_API_KEY` exported so new users can authenticate right inside the TUI; stored credentials also work in headless `-p` mode.
-  - `/logout` (and `/logout deepseek`): Removes the stored provider API key from `~/.euler/auth.json` (reverting to `DEEPSEEK_API_KEY` env fallback if set).
+  - `/login` (and `/login deepseek|opencode-go|chatgpt`): Opens a borderless bottom provider login picker for DeepSeek (`API key`), OpenCode Go (`API key`), and ChatGPT Plus/Pro (`OAuth`). API keys are entered masked (`••••`), saved atomically (`0600`) to `~/.euler/auth.json`, and verified live via `GET /models`. ChatGPT Plus/Pro runs OpenAI's SIWC OAuth 2.0 PKCE + OIDC flow (accepting both automatic local `127.0.0.1` callback and pasted callback URLs for remote SSH boxes), stores rotated refresh tokens privately in `~/.euler/chatgpt/`, and discovers eligible `chatgpt/*` models for both TUI and headless `-p` mode.
+  - `/logout [provider]`: Removes the stored provider API key from `~/.euler/auth.json` (reverting to env fallback if set), or for `chatgpt` revokes the remote OAuth refresh token at OpenAI and clears local tokens.
   - `/model`: Opens a searchable borderless model & thinking-effort picker directly below the bottom horizontal bar showing up to 5 models at a time (type to filter by ID/name, `↑`/`↓` to browse/scroll through all models, `Tab` or `←`/`→` when search is empty to switch thinking level, `Enter` to confirm, `Esc` to cancel).
   - `/model <id> [effort]`: Shorthand to switch model (and optionally thinking effort) directly.
   - `/effort`: Opens a bottom interactive 6-stop slider (`off`, `low`, `medium`, `high`, `xhigh`, `max`) directly below the bottom horizontal bar with per-level descriptions, `(current)` marker, and red highlight on `xhigh`/`max` (`←`/`→` to slide, `Enter` to select, `Esc` to go back).

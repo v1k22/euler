@@ -86,7 +86,12 @@ func (c *Client) RegisterProvider(cfg ProviderConfig) {
 		Name:           cfg.Name,
 		BaseURL:        strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
 		APIKey:         strings.TrimSpace(cfg.APIKey),
+		DefaultAPI:     strings.TrimSpace(cfg.DefaultAPI),
+		DisableStore:   cfg.DisableStore,
 		RequireSession: cfg.RequireSession,
+		HasAuth:        cfg.HasAuth,
+		TokenSource:    cfg.TokenSource,
+		ListModelsFunc: cfg.ListModelsFunc,
 	}
 	if len(cfg.ExtraHeaders) > 0 {
 		copied.ExtraHeaders = make(map[string]string, len(cfg.ExtraHeaders))
@@ -137,17 +142,26 @@ func (c *Client) APIKey() string {
 	return ""
 }
 
-// HasAPIKey reports whether the active model's provider currently has an API key configured.
+// HasAPIKey reports whether the active model's provider currently has valid credentials configured.
 func (c *Client) HasAPIKey() bool {
-	return c.APIKey() != ""
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	provID, _ := SplitModelRef(c.model)
+	if p, ok := c.providers[provID]; ok {
+		return p.isAuthenticated()
+	}
+	if p, ok := c.providers[c.defaultProvider]; ok {
+		return p.isAuthenticated()
+	}
+	return false
 }
 
-// HasAnyAPIKey reports whether at least one registered provider has a non-empty API key.
+// HasAnyAPIKey reports whether at least one registered provider has valid credentials configured.
 func (c *Client) HasAnyAPIKey() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, p := range c.providers {
-		if p.APIKey != "" {
+		if p.isAuthenticated() {
 			return true
 		}
 	}
@@ -180,9 +194,15 @@ func (c *Client) ProviderAPIKey(providerID string) string {
 	return ""
 }
 
-// HasProviderAPIKey reports whether providerID has a non-empty API key configured.
+// HasProviderAPIKey reports whether providerID has valid credentials configured.
 func (c *Client) HasProviderAPIKey(providerID string) bool {
-	return c.ProviderAPIKey(providerID) != ""
+	id := strings.ToLower(strings.TrimSpace(providerID))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if p, ok := c.providers[id]; ok {
+		return p.isAuthenticated()
+	}
+	return false
 }
 
 // Model returns the currently selected canonical model ID.
@@ -272,8 +292,12 @@ func (c *Client) resolveModelRoute(modelRef string, prov ProviderConfig, wireMod
 	if prov.ID == ProviderOpenCodeGo {
 		return inferOpenCodeGoRoute(wireModel, prov.BaseURL)
 	}
+	defaultAPI := APIChatCompletions
+	if prov.DefaultAPI != "" {
+		defaultAPI = prov.DefaultAPI
+	}
 	return ModelRoute{
-		API:     APIChatCompletions,
+		API:     defaultAPI,
 		BaseURL: prov.BaseURL,
 	}
 }
@@ -353,8 +377,23 @@ func (c *Client) ListProviderModels(ctx context.Context, providerID string) ([]M
 	if err != nil {
 		return nil, err
 	}
-	if prov.APIKey == "" {
-		return nil, fmt.Errorf("no %s API key configured — run /login %s", providerDisplayName(prov), prov.ID)
+	if !prov.isAuthenticated() {
+		return nil, fmt.Errorf("not signed in to %s — run /login %s", providerDisplayName(prov), prov.ID)
+	}
+	if prov.ListModelsFunc != nil {
+		models, err := prov.ListModelsFunc(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.recordModelRoutes(models)
+		return models, nil
+	}
+	bearer := prov.APIKey
+	if bearer == "" && prov.TokenSource != nil {
+		bearer, err = prov.TokenSource(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%s auth failed: %w", providerDisplayName(prov), err)
+		}
 	}
 
 	url := prov.BaseURL + "/models"
@@ -362,7 +401,7 @@ func (c *Client) ListProviderModels(ctx context.Context, providerID string) ([]M
 	if err != nil {
 		return nil, fmt.Errorf("create models request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	req.Header.Set("Authorization", "Bearer "+bearer)
 	for k, v := range prov.ExtraHeaders {
 		req.Header.Set(k, v)
 	}
@@ -545,8 +584,15 @@ func (c *Client) StreamChatWithOptions(
 	if err != nil {
 		return Message{}, "", err
 	}
+	if prov.APIKey == "" && prov.TokenSource != nil {
+		tok, tokErr := prov.TokenSource(ctx)
+		if tokErr != nil {
+			return Message{}, "", fmt.Errorf("%s auth failed: %w", providerDisplayName(prov), tokErr)
+		}
+		prov.APIKey = tok
+	}
 	if prov.APIKey == "" {
-		return Message{}, "", fmt.Errorf("no %s API key configured — run /login %s", providerDisplayName(prov), prov.ID)
+		return Message{}, "", fmt.Errorf("no %s credentials configured — run /login %s", providerDisplayName(prov), prov.ID)
 	}
 
 	route := c.resolveModelRoute(modelRef, prov, wireModel)

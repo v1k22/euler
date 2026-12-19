@@ -43,7 +43,7 @@ func (m *App) renderStartupBanner() string {
 	cw := m.contentWidth()
 	hintText := "Type a prompt below and press Enter (/login, /model, /effort, /views, /skills, /q)."
 	if m.agent != nil && !m.agent.HasAPIKey() {
-		hintText = "No API key configured for active provider — run /login to add your DeepSeek or OpenCode Go key."
+		hintText = "No credentials configured for active provider — run /login (DeepSeek, OpenCode Go, or ChatGPT Plus/Pro)."
 	}
 
 	metaLine := styleHeaderMeta.Render(" "+m.modelName+"  ·  thinking: ") +

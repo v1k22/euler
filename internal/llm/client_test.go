@@ -595,3 +595,75 @@ func TestModelCostCalculationTiersAndLiveModelsParsing(t *testing.T) {
 		t.Fatalf("unexpected parsed ModelCost: %+v", mc)
 	}
 }
+
+func TestChatGPTProviderDynamicTokenStoreFalseAndModels(t *testing.T) {
+	var (
+		gotAuth string
+		gotBody map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		if r.URL.Path != "/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ChatGPT OK\"}\n\n")
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"total_tokens\":60}}}\n\n")
+	}))
+	defer srv.Close()
+
+	client := NewClient("http://unused", "", "chatgpt/gpt-5.4", "max")
+	client.RegisterProvider(ProviderConfig{
+		ID:           ProviderChatGPT,
+		Name:         "ChatGPT (Plus / Pro)",
+		BaseURL:      srv.URL,
+		DefaultAPI:   APIOpenAIResponses,
+		DisableStore: true,
+		HasAuth:      func() bool { return true },
+		TokenSource:  func(context.Context) (string, error) { return "oauth-live-token", nil },
+		ListModelsFunc: func(context.Context) ([]ModelInfo, error) {
+			return []ModelInfo{{
+				ID:            "chatgpt/gpt-5.4",
+				Provider:      ProviderChatGPT,
+				API:           APIOpenAIResponses,
+				BaseURL:       srv.URL,
+				Name:          "GPT-5.4 (ChatGPT)",
+				ContextWindow: 272000,
+			}}, nil
+		},
+	})
+
+	if !client.HasAPIKey() || !client.HasProviderAPIKey(ProviderChatGPT) {
+		t.Fatal("expected HasAPIKey=true for authenticated dynamic OAuth provider")
+	}
+	models, err := client.ListModels(context.Background())
+	if err != nil || len(models) != 1 || models[0].ID != "chatgpt/gpt-5.4" {
+		t.Fatalf("unexpected ChatGPT models: %+v err=%v", models, err)
+	}
+
+	msg, finish, err := client.StreamChat(context.Background(), []Message{
+		{Role: "system", Content: "You are Euler."},
+		{Role: "user", Content: "hi"},
+	}, nil, StreamCallbacks{})
+	if err != nil {
+		t.Fatalf("StreamChat chatgpt: %v", err)
+	}
+	if msg.Content != "ChatGPT OK" || finish != "stop" {
+		t.Fatalf("unexpected reply: msg=%+v finish=%q", msg, finish)
+	}
+	if gotAuth != "Bearer oauth-live-token" {
+		t.Fatalf("Authorization = %q, want Bearer oauth-live-token", gotAuth)
+	}
+	if gotBody["store"] != false || gotBody["stream"] != true || gotBody["model"] != "gpt-5.4" {
+		t.Fatalf("expected store=false, stream=true, model=gpt-5.4; got %+v", gotBody)
+	}
+	reasoningCfg, _ := gotBody["reasoning"].(map[string]any)
+	if reasoningCfg["effort"] != "xhigh" {
+		t.Fatalf("expected chatgpt effort max clamped to xhigh, got %+v", reasoningCfg)
+	}
+}

@@ -180,6 +180,7 @@ func (m *App) dispatchSlashCommand(raw string, ctx *termui.Context) {
 
 	switch cmd.name {
 	case "/quit":
+		m.cancelChatGPTLogin()
 		m.stopBgWatcher()
 		m.saveCurrentSession(ctx)
 		ctx.Quit()

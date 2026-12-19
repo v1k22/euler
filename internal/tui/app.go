@@ -12,6 +12,7 @@ import (
 	"euler/internal/agent"
 	"euler/internal/auth"
 	"euler/internal/bgjob"
+	"euler/internal/chatgpt"
 	"euler/internal/llm"
 	"euler/internal/session"
 	"euler/internal/settings"
@@ -104,6 +105,7 @@ type App struct {
 	bgWatchStop       chan struct{}
 	store             *session.Store
 	authStore         *auth.Store
+	chatgptProfile    *chatgpt.Profile
 	settingsStore     *settings.Store
 	userSettings      settings.Settings
 	settingsDraft     settings.Settings
@@ -128,6 +130,10 @@ type App struct {
 	loginStep         loginStep
 	loginIdx          int
 	loginInput        termui.TextInput
+	oauthCancel       context.CancelFunc
+	oauthManualCh     chan string
+	oauthBrowserOpen  bool
+	oauthURLShown     bool
 	pickerIdx         int
 	pickerScroll      int
 	pickerEffort      string
@@ -412,7 +418,7 @@ func (m *App) resizeInputs() {
 
 // OnTick advances the spinner animation while a turn or any background job is running.
 func (m *App) OnTick(ctx *termui.Context) {
-	if m.busy || (m.bgMgr != nil && m.bgMgr.HasRunning()) {
+	if m.busy || (m.bgMgr != nil && m.bgMgr.HasRunning()) || (m.mode == modeLoginPicker && m.loginStep == loginStepOAuthWait) {
 		m.spinnerIdx = (m.spinnerIdx + 1) % len(spinnerFrames)
 	}
 }
@@ -434,6 +440,12 @@ func (m *App) OnEvent(ev any, ctx *termui.Context) {
 		m.handleCompactionDone(msg, ctx)
 	case loginVerifiedMsg:
 		m.handleLoginVerified(msg, ctx)
+	case chatgptOAuthURLMsg:
+		m.handleChatGPTOAuthURL(msg, ctx)
+	case chatgptOAuthDoneMsg:
+		m.handleChatGPTOAuthDone(msg, ctx)
+	case chatgptLogoutDoneMsg:
+		m.handleChatGPTLogoutDone(msg, ctx)
 	case enhancedSummaryMsg:
 		m.handleEnhancedSummary(msg, ctx)
 	}
@@ -1173,7 +1185,7 @@ func (m *App) View() string {
 	inputRow := indentLines(m.input.View(), " ")
 	if m.mode == modeModelPicker {
 		inputRow = " " + m.pickerInput.View()
-	} else if m.mode == modeLoginPicker && m.loginStep == loginStepAPIKey {
+	} else if m.mode == modeLoginPicker && (m.loginStep == loginStepAPIKey || m.loginStep == loginStepOAuthWait) {
 		inputRow = " " + m.loginInput.View()
 	}
 
@@ -1187,6 +1199,9 @@ func (m *App) View() string {
 		}
 		rightHint := "/login · /model · /effort · /settings · /resume · /q "
 		switch {
+		case m.mode == modeLoginPicker && m.loginStep == loginStepOAuthWait:
+			statusPart = m.spinnerView() + " ChatGPT OAuth"
+			rightHint = "finish in browser or paste callback URL + Enter · Esc cancel "
 		case m.mode == modeLoginPicker && m.loginStep == loginStepAPIKey:
 			statusPart = "enter API key"
 			rightHint = "paste key · Enter save & verify · Esc back "

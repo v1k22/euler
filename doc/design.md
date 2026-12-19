@@ -350,3 +350,18 @@ This document records numbered architectural and technical design decisions for 
   - Display `· $0.000` in Euler's bottom footer (`internal/tui/app.go`) and in `/context` (`internal/tui/context_ui.go`).
 - **Rationale:** Exact token-accurate cost accounting matching Pi across all 4 protocols and both providers, thread-safe across background Enhanced summary calls, persisted losslessly per session, and cleanly visible in the footer without visual clutter.
 - **Revisit If:** We later add token counters (`↑in ↓out`) or context percentage inline in the footer alongside `$ cost`.
+
+---
+
+## Decision 022: Sign in with ChatGPT (Plus / Pro OAuth 2.0 + OIDC) Integration (`internal/chatgpt`)
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** The user provided a verified standalone Go package (`Euler-ChatGPT-OAuth.zip`) implementing OpenAI's official "Sign in with ChatGPT" (SIWC) OAuth 2.0 + OIDC Dynamic Client Registration flow (`auth.openai.com` + `api.openai.com/v1/responses`) so ChatGPT Plus/Pro subscribers can use their subscription models inside Euler without an OpenAI API key.
+- **Decision:**
+  - Integrate the package cleanly as `internal/chatgpt` (`login.go`, `store.go`, `api.go`, `storage_unix.go`, `storage_windows.go`, `login_test.go`), unifying credential storage under `~/.euler/chatgpt/` (`0700` private dir, `0600` atomic profile files, `EULER_CHATGPT_DIR` override, Windows DPAPI, `flock` locking for rotated refresh tokens, full RS256 OIDC ID token & `chatgpt.tokens.use.direct` plan scope verification).
+  - Support **both** automatic `127.0.0.1:<port>/auth/callback` browser redirects (local desktop) **and** manual callback URL paste (`LoginWithManualCallback`) running through the exact same `state`/`code`/`client_id`/`iss` validator so `/login chatgpt` works seamlessly on remote SSH Linux servers as well.
+  - Extend `llm.ProviderConfig` cleanly with optional `DefaultAPI`, `DisableStore`, `HasAuth`, `TokenSource`, and `ListModelsFunc` hooks — registering `ProviderChatGPT` (`chatgpt/<slug>`) on Euler's existing `api_responses.go` SSE adapter (`store: false`, streaming reasoning summaries, `bash` tool calling, auto-refreshing OAuth tokens, and clamping `max` → `xhigh`).
+  - Add **ChatGPT (Plus / Pro)** to `/login` & `/logout` (`internal/tui/login_ui.go`) and wire it into `main.go` so authenticated `chatgpt/*` models work identically in interactive TUI and headless (`-p`) modes.
+- **Rationale:** Clean separation of OAuth lifecycle (`internal/chatgpt`) from multi-provider SSE streaming (`internal/llm/api_responses.go`), zero duplicated SSE/tool-loop code, strict OIDC/PKCE security, full SSH + local browser ergonomics, and 100% compatibility with headless `-p` and `/resume`.
+- **Revisit If:** We later expose multi-profile switching (`/login chatgpt <profile>`) inside the TUI.

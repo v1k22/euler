@@ -13,6 +13,7 @@ import (
 	"euler/internal/agent"
 	"euler/internal/auth"
 	"euler/internal/bgjob"
+	"euler/internal/chatgpt"
 	"euler/internal/config"
 	"euler/internal/headless"
 	"euler/internal/llm"
@@ -154,6 +155,47 @@ func main() {
 		ExtraHeaders:   map[string]string{"x-opencode-client": "euler"},
 		RequireSession: true,
 	})
+
+	chatgptProfile, chatgptErr := chatgpt.Open("default")
+	if chatgptErr != nil {
+		fmt.Fprintf(os.Stderr, "euler: chatgpt profile warning: %v\n", chatgptErr)
+	} else {
+		client.RegisterProvider(llm.ProviderConfig{
+			ID:           llm.ProviderChatGPT,
+			Name:         "ChatGPT (Plus / Pro)",
+			BaseURL:      chatgpt.ResourceBaseURL,
+			DefaultAPI:   llm.APIOpenAIResponses,
+			DisableStore: true,
+			HasAuth:      chatgptProfile.IsLoggedIn,
+			TokenSource:  chatgptProfile.AccessToken,
+			ListModelsFunc: func(ctx context.Context) ([]llm.ModelInfo, error) {
+				rawModels, err := chatgptProfile.Models(ctx)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]llm.ModelInfo, 0, len(rawModels))
+				for _, m := range rawModels {
+					name := m.Name
+					if name == "" {
+						name = m.Slug
+					}
+					out = append(out, llm.ModelInfo{
+						ID:            llm.FormatModelRef(llm.ProviderChatGPT, m.Slug),
+						Provider:      llm.ProviderChatGPT,
+						API:           llm.APIOpenAIResponses,
+						BaseURL:       chatgpt.ResourceBaseURL,
+						Name:          name + " (ChatGPT)",
+						ContextWindow: int(m.Context),
+						Effort: &llm.ModelEffortCfg{
+							SupportedLevels: []string{"low", "medium", "high", "xhigh"},
+							DefaultLevel:    "high",
+						},
+					})
+				}
+				return out, nil
+			},
+		})
+	}
 	ag := agent.New(client, systemPrompt)
 	ag.SetCompactPrompt(cfg.CompactPrompt)
 	ag.SetEnhancedPrompt(cfg.EnhancedPrompt)
@@ -210,6 +252,9 @@ func main() {
 	app.SetThemesDir(themesDir)
 	app.SetSettingsStore(settingsStore, userSettings)
 	app.SetAuthStore(authStore)
+	if chatgptProfile != nil {
+		app.SetChatGPTProfile(chatgptProfile)
+	}
 	app.SetSkillsConfig(cfg.SystemPrompt, cfg.SkillsDir, discoveredSkills)
 	if strings.TrimSpace(opts.sessionID) != "" {
 		sess, err := store.Load(strings.TrimSpace(opts.sessionID))

@@ -30,6 +30,7 @@ type responsesRequest struct {
 	Input        []any               `json:"input"`
 	Tools        []responsesTool     `json:"tools,omitempty"`
 	Reasoning    *responsesReasoning `json:"reasoning,omitempty"`
+	Store        *bool               `json:"store,omitempty"`
 	Stream       bool                `json:"stream"`
 }
 
@@ -111,10 +112,20 @@ func (c *Client) streamOpenAIResponses(
 	var reasoningCfg *responsesReasoning
 	normEffort := NormalizeEffort(effort)
 	if normEffort != "off" {
+		respEffort := normEffort
+		if prov.ID == ProviderChatGPT && respEffort == "max" {
+			respEffort = "xhigh"
+		}
 		reasoningCfg = &responsesReasoning{
-			Effort:  normEffort,
+			Effort:  respEffort,
 			Summary: "auto",
 		}
+	}
+
+	var storePtr *bool
+	if prov.DisableStore {
+		f := false
+		storePtr = &f
 	}
 
 	reqBody := responsesRequest{
@@ -123,6 +134,7 @@ func (c *Client) streamOpenAIResponses(
 		Input:        inputItems,
 		Tools:        respTools,
 		Reasoning:    reasoningCfg,
+		Store:        storePtr,
 		Stream:       true,
 	}
 
