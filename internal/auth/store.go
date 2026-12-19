@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	ProviderDeepSeek = "deepseek"
-	TypeAPIKey       = "api_key"
+	ProviderDeepSeek   = "deepseek"
+	ProviderOpenCodeGo = "opencode-go"
+	TypeAPIKey         = "api_key"
 )
 
 // Credential represents a persisted provider credential in auth.json.

@@ -41,7 +41,7 @@ func (m *App) renderStartupBanner() string {
 
 	hintLine := " Type a prompt below and press Enter (/login, /model, /effort, /views, /skills, /q)."
 	if m.agent != nil && !m.agent.HasAPIKey() {
-		hintLine = " No DeepSeek API key configured yet — run /login to paste your API key and get started."
+		hintLine = " No API key configured for active provider — run /login to add your DeepSeek or OpenCode Go key."
 	}
 
 	return lipgloss.JoinVertical(

@@ -99,6 +99,7 @@ func Run(ctx context.Context, ag *agent.Agent, store *session.Store, opts Option
 		title = session.DeriveTitle(prompt)
 	}
 
+	ag.SetSessionID(sessID)
 	fmt.Fprintf(stderr, "session: %s (%s, thinking: %s)\n", sessID, ag.Model(), ag.ThinkingEffort())
 
 	var allAnswers strings.Builder

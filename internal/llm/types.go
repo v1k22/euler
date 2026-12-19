@@ -1,13 +1,14 @@
 package llm
 
-// Message represents a chat message in OpenAI/DeepSeek chat completions format.
+// Message represents a chat message in Euler's canonical conversation chain.
 type Message struct {
-	Role             string     `json:"role"`
-	Content          string     `json:"content"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID       string     `json:"tool_call_id,omitempty"`
-	Name             string     `json:"name,omitempty"`
+	Role               string     `json:"role"`
+	Content            string     `json:"content"`
+	ReasoningContent   string     `json:"reasoning_content,omitempty"`
+	ReasoningSignature string     `json:"reasoning_signature,omitempty"`
+	ToolCalls          []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID         string     `json:"tool_call_id,omitempty"`
+	Name               string     `json:"name,omitempty"`
 }
 
 // Tool describes a callable function tool for the model.
@@ -25,9 +26,10 @@ type ToolFunction struct {
 
 // ToolCall represents an assistant's invocation of a tool.
 type ToolCall struct {
-	ID       string           `json:"id"`
-	Type     string           `json:"type"`
-	Function ToolCallFunction `json:"function"`
+	ID               string           `json:"id"`
+	Type             string           `json:"type"`
+	Function         ToolCallFunction `json:"function"`
+	ThoughtSignature string           `json:"thought_signature,omitempty"`
 }
 
 // ToolCallFunction holds the tool name and JSON-encoded arguments.
@@ -46,12 +48,30 @@ type StreamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
+// PromptTokensDetails captures OpenAI-compatible cached token metrics (used by OpenCode Go).
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
+}
+
 // Usage reports token counts returned by /chat/completions.
 type Usage struct {
-	PromptTokens         int `json:"prompt_tokens"`
-	CompletionTokens     int `json:"completion_tokens"`
-	TotalTokens          int `json:"total_tokens"`
-	PromptCacheHitTokens int `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptTokens         int                  `json:"prompt_tokens"`
+	CompletionTokens     int                  `json:"completion_tokens"`
+	TotalTokens          int                  `json:"total_tokens"`
+	PromptCacheHitTokens int                  `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptTokensDetails  *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+// EffectiveCacheHitTokens returns cached prompt tokens across both DeepSeek's
+// top-level prompt_cache_hit_tokens and OpenAI's prompt_tokens_details.cached_tokens.
+func (u Usage) EffectiveCacheHitTokens() int {
+	if u.PromptCacheHitTokens > 0 {
+		return u.PromptCacheHitTokens
+	}
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		return u.PromptTokensDetails.CachedTokens
+	}
+	return 0
 }
 
 // ChatRequest is the request body sent to /chat/completions.
@@ -68,6 +88,9 @@ type ChatRequest struct {
 // ModelInfo describes an available model returned by GET /models.
 type ModelInfo struct {
 	ID            string          `json:"id"`
+	Provider      string          `json:"provider,omitempty"`
+	API           string          `json:"api,omitempty"`
+	BaseURL       string          `json:"base_url,omitempty"`
 	Name          string          `json:"name,omitempty"`
 	ContextWindow int             `json:"context_window,omitempty"`
 	Effort        *ModelEffortCfg `json:"effort,omitempty"`

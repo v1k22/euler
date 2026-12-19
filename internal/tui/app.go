@@ -171,10 +171,16 @@ func New(ag *agent.Agent, store *session.Store, modelName, thinkingEffort string
 	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(colorSubtle)
 	ti.CursorStyle = styleUserPrefix
 	ti.CollapseLargePastes = true
+	ti.Wrap = true
+	ti.MaxVisibleLines = 8
 	ti.Focus()
 	ti.CharLimit = 4096
 
-	models := ensureModelInList(llm.DefaultModels(), modelName)
+	models := llm.DefaultModels()
+	if ag != nil && ag.HasProviderAPIKey(llm.ProviderOpenCodeGo) {
+		models = append(models, llm.DefaultOpenCodeGoModels()...)
+	}
+	models = ensureModelInList(models, modelName)
 	wd, _ := os.Getwd()
 
 	return &App{
@@ -224,7 +230,7 @@ func (m *App) spinnerView() string {
 }
 
 func (m *App) fetchModelsAsync(ctx *termui.Context) {
-	if ctx == nil || m.agent == nil || !m.agent.HasAPIKey() {
+	if ctx == nil || m.agent == nil || !m.agent.HasAnyAPIKey() {
 		return
 	}
 	go func() {
@@ -316,6 +322,14 @@ func (m *App) resizeInputs() {
 		inputWidth = 10
 	}
 	m.input.Width = inputWidth
+	maxLines := m.height / 3
+	if maxLines < 3 {
+		maxLines = 3
+	}
+	if maxLines > 10 {
+		maxLines = 10
+	}
+	m.input.MaxVisibleLines = maxLines
 
 	pickerWidth := m.width - 11
 	if pickerWidth < 10 {
@@ -473,6 +487,9 @@ func (m *App) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 			m.slashIdx = (m.slashIdx - 1 + len(suggestions)) % len(suggestions)
 			return
 		}
+		if m.input.MoveUp() {
+			return
+		}
 		if len(m.promptHist) > 0 {
 			if m.histIdx == -1 {
 				m.histIdx = len(m.promptHist) - 1
@@ -489,6 +506,9 @@ func (m *App) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 	case termui.KeyDown:
 		if suggestions := m.slashSuggestions(); len(suggestions) > 0 {
 			m.slashIdx = (m.slashIdx + 1) % len(suggestions)
+			return
+		}
+		if m.input.MoveDown() {
 			return
 		}
 		if m.histIdx != -1 {
@@ -749,11 +769,12 @@ func (m *App) rerenderTranscript(ctx *termui.Context) {
 
 func (m *App) submitPrompt(displayPrompt, expandedPrompt string, ctx *termui.Context) {
 	if m.agent != nil && !m.agent.HasAPIKey() {
+		prov, _ := llm.SplitModelRef(m.modelName)
 		m.input.SetValue("")
 		m.histIdx = -1
 		m.commitBlock(transcriptBlock{
 			kind: blockError,
-			text: "no DeepSeek API key configured — run /login to add your API key (or export DEEPSEEK_API_KEY)",
+			text: fmt.Sprintf("no %s API key configured — run /login %s to add your API key", prov, prov),
 		}, ctx)
 		return
 	}
@@ -1072,7 +1093,7 @@ func (m *App) View() string {
 		bar = styleBarActive.Render(barLine)
 	}
 
-	inputRow := " " + m.input.View()
+	inputRow := indentLines(m.input.View(), " ")
 	if m.mode == modeModelPicker {
 		inputRow = " " + m.pickerInput.View()
 	} else if m.mode == modeLoginPicker && m.loginStep == loginStepAPIKey {
@@ -1204,4 +1225,8 @@ func (m *App) View() string {
 	}
 
 	return liveStr + "\n\n" + chrome
+}
+
+func indentLines(s, prefix string) string {
+	return prefix + strings.ReplaceAll(s, "\n", "\n"+prefix)
 }

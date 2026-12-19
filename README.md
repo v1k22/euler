@@ -22,7 +22,8 @@ Euler runs on a custom inline differential terminal UI (`internal/termui`) with 
   - `expanded` — Full inline thinking blocks and `bash` tool outputs.
 - **Single Tool: `bash` (Foreground + Background)** — Supports optional `"background": true` to launch long-running commands in their own process group, display running jobs cleanly below the prompt bar, and automatically wake Euler once they complete.
 - **Cache-Preserving Steering** — Type and press `Enter` while Euler is running to redirect it cleanly at the next post-tool / post-answer boundary without interrupting in-flight thinking, output tokens, or running commands.
-- **Easy Onboarding (`/login` & `/logout`)** — Launch without any environment variables, run `/login`, paste your DeepSeek API key into a masked prompt (`0600` saved to `~/.euler/auth.json`), and verify live via `GET /models`.
+- **Multi-Provider, Multi-Protocol Support (DeepSeek + All 30 OpenCode Go Models)** — Connects to DeepSeek direct (`deepseek-flash`, `deepseek-v4-pro`) and all 30 **OpenCode Go** chat models (`OPENCODE_API_KEY`) via 4 isolated wire adapters (`chat-completions` for DeepSeek/GLM/Kimi/MiniMax, Anthropic `messages` for Claude Haiku 5.5/Qwen4/MiniMax M3, OpenAI `responses` for GPT-6 Luna/Grok 4.7, and Google `generate-content` for Gemini 4 Argon) with `x-opencode-session` routing.
+- **Easy Onboarding (`/login` & `/logout`)** — Launch without any environment variables, run `/login`, select DeepSeek or OpenCode Go, paste your API key into a masked prompt (`0600` saved to `~/.euler/auth.json`), and verify live via `GET /models`.
 - **Auto-Compaction & `/context`** — Real DeepSeek SSE token & KV cache hit tracking, configurable soft threshold (`auto-compaction-context`, `500K` default) + `auto-compact` toggle, and an unconditional `>95%` model-window safety ceiling.
 - **Skills (`SKILL.md`)** — Progressive-disclosure skills loaded from `~/.euler/skills` and `.euler/skills` by default, with optional cross-harness import (`/settings import-skills true`) across `.agents`, Pi, Claude Code, Codex, OpenCode, and Antigravity.
 - **Interchangeable Sessions & Headless Mode (`-p`, `-s`)** — Sessions persist atomically to `~/.local/share/euler/sessions` and resume seamlessly across TUI (`/resume`, `-s`) and headless (`-p`) runs.
@@ -91,8 +92,10 @@ echo "list go files" | ./euler -p -
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DEEPSEEK_API_KEY` | — | DeepSeek API bearer token (fallback if not logged in via `/login`). |
+| `DEEPSEEK_API_KEY` | — | DeepSeek API bearer token (fallback if not logged in via `/login deepseek`). |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | OpenAI-compatible DeepSeek API base URL. |
+| `OPENCODE_API_KEY` | — | OpenCode Go API key (fallback if not logged in via `/login opencode-go`); unlocks all 30 `opencode-go/*` chat models. |
+| `OPENCODE_GO_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` | OpenCode Go base URL (Anthropic & Google sub-endpoints are auto-discovered). |
 | `EULER_MODEL` | `deepseek-flash` | Default model ID. |
 | `EULER_THINKING` | `high` | Default thinking effort (`off`..`max`). |
 | `EULER_AUTH_FILE` | `~/.euler/auth.json` | Override credential store path. |

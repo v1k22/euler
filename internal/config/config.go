@@ -10,6 +10,7 @@ import (
 
 const (
 	DefaultBaseURL           = "https://api.deepseek.com"
+	DefaultOpenCodeGoBaseURL = "https://opencode.ai/inference/go/openai/v1"
 	DefaultModel             = "deepseek-flash"
 	DefaultThinkingEffort    = "high"
 	DefaultSystemPromptRel   = "prompt/system.md"
@@ -40,7 +41,10 @@ const (
 type Config struct {
 	APIKey             string
 	BaseURL            string
+	OpenCodeAPIKey     string
+	OpenCodeGoBaseURL  string
 	Model              string
+	ModelFromEnv       bool
 	ThinkingEffort     string
 	SessionsDir        string
 	SettingsPath       string
@@ -66,7 +70,16 @@ func Load() (Config, error) {
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 
-	model := strings.TrimSpace(os.Getenv("EULER_MODEL"))
+	opencodeAPIKey := strings.TrimSpace(os.Getenv("OPENCODE_API_KEY"))
+	opencodeBaseURL := strings.TrimSpace(os.Getenv("OPENCODE_GO_BASE_URL"))
+	if opencodeBaseURL == "" {
+		opencodeBaseURL = DefaultOpenCodeGoBaseURL
+	}
+	opencodeBaseURL = strings.TrimRight(opencodeBaseURL, "/")
+
+	rawModel := strings.TrimSpace(os.Getenv("EULER_MODEL"))
+	modelFromEnv := rawModel != ""
+	model := rawModel
 	if model == "" {
 		model = DefaultModel
 	}
@@ -99,7 +112,10 @@ func Load() (Config, error) {
 	return Config{
 		APIKey:             apiKey,
 		BaseURL:            baseURL,
+		OpenCodeAPIKey:     opencodeAPIKey,
+		OpenCodeGoBaseURL:  opencodeBaseURL,
 		Model:              model,
+		ModelFromEnv:       modelFromEnv,
 		ThinkingEffort:     thinking,
 		SessionsDir:        sessionsDir,
 		SettingsPath:       settingsPath,

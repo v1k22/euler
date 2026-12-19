@@ -37,9 +37,17 @@ var loginProviders = []loginProvider{
 		authType: "API key",
 		keyURL:   "https://platform.deepseek.com/api_keys",
 	},
+	{
+		id:       auth.ProviderOpenCodeGo,
+		name:     "OpenCode Go",
+		envVar:   "OPENCODE_API_KEY",
+		authType: "API key",
+		keyURL:   "https://opencode.ai/auth",
+	},
 }
 
 type loginVerifiedMsg struct {
+	providerID   string
 	providerName string
 	models       []llm.ModelInfo
 	err          error
@@ -68,7 +76,7 @@ func (m *App) providerStatus(p loginProvider) auth.Status {
 	if m.authStore != nil {
 		return m.authStore.ProviderStatus(p.id, p.envVar)
 	}
-	if m.agent != nil && m.agent.HasAPIKey() {
+	if m.agent != nil && m.agent.HasProviderAPIKey(p.id) {
 		return auth.Status{Configured: true, Source: "env: " + p.envVar}
 	}
 	return auth.Status{}
@@ -82,7 +90,7 @@ func (m *App) handleLoginCommand(cmdText string, ctx *termui.Context) {
 	if len(fields) >= 2 {
 		query := strings.ToLower(fields[1])
 		for i, p := range loginProviders {
-			if p.id == query || strings.EqualFold(p.name, query) {
+			if p.id == query || strings.EqualFold(p.name, query) || (p.id == auth.ProviderOpenCodeGo && query == "opencode") {
 				m.loginIdx = i
 				m.enterLoginAPIKeyStep()
 				return
@@ -90,7 +98,7 @@ func (m *App) handleLoginCommand(cmdText string, ctx *termui.Context) {
 		}
 		m.commitBlock(transcriptBlock{
 			kind: blockError,
-			text: fmt.Sprintf("unknown provider %q (available: deepseek)", fields[1]),
+			text: fmt.Sprintf("unknown provider %q (available: deepseek, opencode-go)", fields[1]),
 		}, ctx)
 		return
 	}
@@ -124,7 +132,7 @@ func (m *App) handleLogoutCommand(cmdText string, ctx *termui.Context) {
 		query := strings.ToLower(fields[1])
 		found := false
 		for _, cand := range loginProviders {
-			if cand.id == query || strings.EqualFold(cand.name, query) {
+			if cand.id == query || strings.EqualFold(cand.name, query) || (cand.id == auth.ProviderOpenCodeGo && query == "opencode") {
 				p = cand
 				found = true
 				break
@@ -133,7 +141,7 @@ func (m *App) handleLogoutCommand(cmdText string, ctx *termui.Context) {
 		if !found {
 			m.commitBlock(transcriptBlock{
 				kind: blockError,
-				text: fmt.Sprintf("unknown provider %q (available: deepseek)", fields[1]),
+				text: fmt.Sprintf("unknown provider %q (available: deepseek, opencode-go)", fields[1]),
 			}, ctx)
 			return
 		}
@@ -149,7 +157,7 @@ func (m *App) handleLogoutCommand(cmdText string, ctx *termui.Context) {
 		}
 		fallbackKey, fallbackSrc := m.authStore.ResolveAPIKey(p.id, p.envVar)
 		if m.agent != nil {
-			m.agent.SetAPIKey(fallbackKey)
+			m.agent.SetProviderAPIKey(p.id, fallbackKey)
 		}
 		if fallbackKey != "" {
 			m.commitBlock(transcriptBlock{
@@ -159,7 +167,7 @@ func (m *App) handleLogoutCommand(cmdText string, ctx *termui.Context) {
 			return
 		}
 	} else if m.agent != nil {
-		m.agent.SetAPIKey("")
+		m.agent.SetProviderAPIKey(p.id, "")
 	}
 
 	m.commitBlock(transcriptBlock{
@@ -243,7 +251,7 @@ func (m *App) saveAndVerifyAPIKey(p loginProvider, key string, ctx *termui.Conte
 		}
 	}
 	if m.agent != nil {
-		m.agent.SetAPIKey(key)
+		m.agent.SetProviderAPIKey(p.id, key)
 	}
 
 	masked := auth.MaskKey(key)
@@ -258,8 +266,9 @@ func (m *App) saveAndVerifyAPIKey(p loginProvider, key string, ctx *termui.Conte
 	go func() {
 		reqCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		models, err := m.agent.ListModels(reqCtx)
+		models, err := m.agent.ListProviderModels(reqCtx, p.id)
 		ctx.Post(loginVerifiedMsg{
+			providerID:   p.id,
 			providerName: p.name,
 			models:       models,
 			err:          err,
@@ -276,7 +285,7 @@ func (m *App) handleLoginVerified(msg loginVerifiedMsg, ctx *termui.Context) {
 		return
 	}
 	if len(msg.models) > 0 {
-		m.models = ensureModelInList(msg.models, m.modelName)
+		m.models = mergeProviderModels(m.models, msg.providerID, msg.models, m.modelName)
 		m.syncModelContextWindow()
 		m.adjustModelScroll(len(m.filteredModels()))
 	}
@@ -284,6 +293,18 @@ func (m *App) handleLoginVerified(msg loginVerifiedMsg, ctx *termui.Context) {
 		kind: blockSystem,
 		text: fmt.Sprintf("Verified %s login (%d models available)", msg.providerName, len(msg.models)),
 	}, ctx)
+}
+
+func mergeProviderModels(existing []llm.ModelInfo, providerID string, incoming []llm.ModelInfo, currentModel string) []llm.ModelInfo {
+	var merged []llm.ModelInfo
+	for _, info := range existing {
+		p, _ := llm.SplitModelRef(info.ID)
+		if p != providerID {
+			merged = append(merged, info)
+		}
+	}
+	merged = append(merged, incoming...)
+	return ensureModelInList(merged, currentModel)
 }
 
 func (m *App) renderLoginPicker() string {

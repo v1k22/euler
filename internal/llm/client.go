@@ -1,36 +1,30 @@
 package llm
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 )
 
-// Client communicates with the DeepSeek OpenAI-compatible Chat Completions API.
+// Client communicates with one or more LLM providers (DeepSeek direct by default,
+// plus OpenCode Go) across OpenAI Chat Completions, Anthropic Messages, OpenAI
+// Responses, and Google Gemini SSE protocols.
 type Client struct {
-	httpClient     *http.Client
-	baseURL        string
-	apiKey         string
-	mu             sync.RWMutex
-	model          string
-	thinkingEffort string
-}
-
-// NormalizeModelID trims whitespace and strips an optional "deepseek/" provider
-// prefix so CLI flags like "--model deepseek/deepseek-flash" work seamlessly.
-func NormalizeModelID(raw string) string {
-	s := strings.TrimSpace(raw)
-	if len(s) > len("deepseek/") && strings.EqualFold(s[:len("deepseek/")], "deepseek/") {
-		s = strings.TrimSpace(s[len("deepseek/"):])
-	}
-	return s
+	httpClient      *http.Client
+	mu              sync.RWMutex
+	defaultProvider string
+	providers       map[string]*ProviderConfig
+	providerOrder   []string
+	modelRoutes     map[string]ModelRoute
+	model           string
+	thinkingEffort  string
+	sessionID       string
 }
 
 // NormalizeEffort canonicalizes a thinking effort level string.
@@ -53,37 +47,143 @@ func NormalizeEffort(level string) string {
 	}
 }
 
-// NewClient constructs a new DeepSeek API client.
+// NewClient constructs a multi-provider Client pre-registered with the DeepSeek provider.
 func NewClient(baseURL, apiKey, model, thinkingEffort string) *Client {
-	return &Client{
-		httpClient:     &http.Client{},
-		baseURL:        strings.TrimRight(baseURL, "/"),
-		apiKey:         strings.TrimSpace(apiKey),
-		model:          NormalizeModelID(model),
-		thinkingEffort: NormalizeEffort(thinkingEffort),
+	c := &Client{
+		httpClient:      &http.Client{},
+		defaultProvider: ProviderDeepSeek,
+		providers:       make(map[string]*ProviderConfig),
+		modelRoutes:     make(map[string]ModelRoute),
+		model:           NormalizeModelID(model),
+		thinkingEffort:  NormalizeEffort(thinkingEffort),
+		sessionID:       newEphemeralSessionID(),
 	}
+	c.RegisterProvider(ProviderConfig{
+		ID:      ProviderDeepSeek,
+		Name:    "DeepSeek",
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+	})
+	return c
 }
 
-// APIKey returns the currently configured API bearer token.
+func newEphemeralSessionID() string {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return "euler-" + hex.EncodeToString(buf[:])
+}
+
+// RegisterProvider adds or replaces a provider configuration (e.g. ProviderOpenCodeGo).
+func (c *Client) RegisterProvider(cfg ProviderConfig) {
+	id := strings.ToLower(strings.TrimSpace(cfg.ID))
+	if id == "" {
+		return
+	}
+	copied := ProviderConfig{
+		ID:             id,
+		Name:           cfg.Name,
+		BaseURL:        strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		APIKey:         strings.TrimSpace(cfg.APIKey),
+		RequireSession: cfg.RequireSession,
+	}
+	if len(cfg.ExtraHeaders) > 0 {
+		copied.ExtraHeaders = make(map[string]string, len(cfg.ExtraHeaders))
+		for k, v := range cfg.ExtraHeaders {
+			copied.ExtraHeaders[k] = v
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.providers[id]; !exists {
+		c.providerOrder = append(c.providerOrder, id)
+	}
+	c.providers[id] = &copied
+}
+
+// SetSessionID sets the active conversation session ID (sent via x-opencode-session
+// when routing requests to providers with RequireSession enabled).
+func (c *Client) SetSessionID(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		c.sessionID = newEphemeralSessionID()
+		return
+	}
+	c.sessionID = trimmed
+}
+
+// SessionID returns the active routing session ID.
+func (c *Client) SessionID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.sessionID
+}
+
+// APIKey returns the API key for the active model's provider.
 func (c *Client) APIKey() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.apiKey
+	provID, _ := SplitModelRef(c.model)
+	if p, ok := c.providers[provID]; ok {
+		return p.APIKey
+	}
+	if p, ok := c.providers[c.defaultProvider]; ok {
+		return p.APIKey
+	}
+	return ""
 }
 
-// HasAPIKey reports whether a non-empty API key is currently configured.
+// HasAPIKey reports whether the active model's provider currently has an API key configured.
 func (c *Client) HasAPIKey() bool {
 	return c.APIKey() != ""
 }
 
-// SetAPIKey updates the API bearer token used for subsequent requests.
-func (c *Client) SetAPIKey(key string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.apiKey = strings.TrimSpace(key)
+// HasAnyAPIKey reports whether at least one registered provider has a non-empty API key.
+func (c *Client) HasAnyAPIKey() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, p := range c.providers {
+		if p.APIKey != "" {
+			return true
+		}
+	}
+	return false
 }
 
-// Model returns the currently selected model ID.
+// SetAPIKey updates the default (DeepSeek) provider's API key.
+func (c *Client) SetAPIKey(key string) {
+	c.SetProviderAPIKey(ProviderDeepSeek, key)
+}
+
+// SetProviderAPIKey updates the API bearer token for a specific registered provider.
+func (c *Client) SetProviderAPIKey(providerID, key string) {
+	id := strings.ToLower(strings.TrimSpace(providerID))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p, ok := c.providers[id]; ok {
+		p.APIKey = strings.TrimSpace(key)
+	}
+}
+
+// ProviderAPIKey returns the stored API key for providerID.
+func (c *Client) ProviderAPIKey(providerID string) string {
+	id := strings.ToLower(strings.TrimSpace(providerID))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if p, ok := c.providers[id]; ok {
+		return p.APIKey
+	}
+	return ""
+}
+
+// HasProviderAPIKey reports whether providerID has a non-empty API key configured.
+func (c *Client) HasProviderAPIKey(providerID string) bool {
+	return c.ProviderAPIKey(providerID) != ""
+}
+
+// Model returns the currently selected canonical model ID.
 func (c *Client) Model() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -116,6 +216,8 @@ func DefaultModels() []ModelInfo {
 	return []ModelInfo{
 		{
 			ID:            "deepseek-flash",
+			Provider:      ProviderDeepSeek,
+			API:           APIChatCompletions,
 			Name:          "DeepSeek-V4.1-Flash",
 			ContextWindow: 1048576,
 			Effort: &ModelEffortCfg{
@@ -125,6 +227,8 @@ func DefaultModels() []ModelInfo {
 		},
 		{
 			ID:            "deepseek-v4-pro",
+			Provider:      ProviderDeepSeek,
+			API:           APIChatCompletions,
 			Name:          "DeepSeek-V4-Pro",
 			ContextWindow: 1048576,
 			Effort: &ModelEffortCfg{
@@ -135,35 +239,237 @@ func DefaultModels() []ModelInfo {
 	}
 }
 
-// ListModels fetches available models from GET /models.
-func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
-	apiKey := c.APIKey()
-	if apiKey == "" {
-		return nil, fmt.Errorf("no DeepSeek API key configured — run /login or set DEEPSEEK_API_KEY")
+func (c *Client) lookupProvider(providerID string) (ProviderConfig, string, error) {
+	id := strings.ToLower(strings.TrimSpace(providerID))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	p, ok := c.providers[id]
+	if !ok {
+		return ProviderConfig{}, "", fmt.Errorf("unknown provider %q", providerID)
 	}
-	url := c.baseURL + "/models"
+	copied := *p
+	if len(p.ExtraHeaders) > 0 {
+		copied.ExtraHeaders = make(map[string]string, len(p.ExtraHeaders))
+		for k, v := range p.ExtraHeaders {
+			copied.ExtraHeaders[k] = v
+		}
+	}
+	return copied, c.sessionID, nil
+}
+
+func (c *Client) resolveModelRoute(modelRef string, prov ProviderConfig, wireModel string) ModelRoute {
+	c.mu.RLock()
+	route, ok := c.modelRoutes[modelRef]
+	c.mu.RUnlock()
+	if ok && route.API != "" {
+		if route.BaseURL == "" {
+			route.BaseURL = prov.BaseURL
+		}
+		return route
+	}
+	if prov.ID == ProviderOpenCodeGo {
+		return inferOpenCodeGoRoute(wireModel, prov.BaseURL)
+	}
+	return ModelRoute{
+		API:     APIChatCompletions,
+		BaseURL: prov.BaseURL,
+	}
+}
+
+func (c *Client) recordModelRoutes(models []ModelInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range models {
+		if m.ID != "" && m.API != "" {
+			c.modelRoutes[m.ID] = ModelRoute{
+				API:     m.API,
+				BaseURL: m.BaseURL,
+			}
+		}
+	}
+}
+
+// ListModels fetches available chat models across all registered providers that have an API key.
+func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
+	c.mu.RLock()
+	order := append([]string(nil), c.providerOrder...)
+	c.mu.RUnlock()
+
+	var (
+		all      []ModelInfo
+		firstErr error
+		anyOK    bool
+	)
+	for _, pid := range order {
+		if !c.HasProviderAPIKey(pid) {
+			continue
+		}
+		models, err := c.ListProviderModels(ctx, pid)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		anyOK = true
+		all = append(all, models...)
+	}
+	if !anyOK {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, fmt.Errorf("no provider API key configured — run /login or set DEEPSEEK_API_KEY / OPENCODE_API_KEY")
+	}
+	return all, nil
+}
+
+// ListProviderModels fetches available chat models from GET /models for one provider
+// and caches each model's wire protocol and endpoint base URL for request dispatch.
+func (c *Client) ListProviderModels(ctx context.Context, providerID string) ([]ModelInfo, error) {
+	prov, _, err := c.lookupProvider(providerID)
+	if err != nil {
+		return nil, err
+	}
+	if prov.APIKey == "" {
+		return nil, fmt.Errorf("no %s API key configured — run /login %s", providerDisplayName(prov), prov.ID)
+	}
+
+	url := prov.BaseURL + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create models request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	for k, v := range prov.ExtraHeaders {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("list models request failed: %w", err)
+		return nil, fmt.Errorf("list models request failed (%s): %w", prov.ID, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, fmt.Errorf("list models error (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("list models error (%s, %d): %s", prov.ID, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	var parsed ModelsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, fmt.Errorf("decode models response: %w", err)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read models response (%s): %w", prov.ID, err)
 	}
-	return parsed.Data, nil
+
+	models, err := parseModelsPayload(prov.ID, prov.BaseURL, data)
+	if err != nil {
+		return nil, err
+	}
+	c.recordModelRoutes(models)
+	return models, nil
+}
+
+func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]ModelInfo, error) {
+	var raw struct {
+		Data []struct {
+			ID            string          `json:"id"`
+			Name          string          `json:"name"`
+			Type          string          `json:"type"`
+			ContextWindow int             `json:"context_window"`
+			Effort        *ModelEffortCfg `json:"effort"`
+			Limit         *struct {
+				Context int `json:"context"`
+			} `json:"limit"`
+			Capabilities *struct {
+				Reasoning *struct {
+					Supported bool     `json:"supported"`
+					Effort    []string `json:"effort"`
+				} `json:"reasoning"`
+			} `json:"capabilities"`
+			API map[string]struct {
+				BaseURL string `json:"base_url"`
+			} `json:"api"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("decode models response (%s): %w", providerID, err)
+	}
+
+	// Supported wire protocols in preference order.
+	supportedAPIs := []string{
+		APIChatCompletions,
+		APIAnthropicMessages,
+		APIOpenAIResponses,
+		APIGoogleGemini,
+	}
+
+	models := make([]ModelInfo, 0, len(raw.Data))
+	for _, entry := range raw.Data {
+		if strings.TrimSpace(entry.ID) == "" {
+			continue
+		}
+		// Skip non-chat models (decision classifiers, embeddings).
+		if entry.Type != "" && entry.Type != "chat" {
+			continue
+		}
+
+		chosenAPI := APIChatCompletions
+		chosenBase := defaultBaseURL
+		if len(entry.API) > 0 {
+			matched := false
+			for _, candidate := range supportedAPIs {
+				if ep, ok := entry.API[candidate]; ok {
+					chosenAPI = candidate
+					if strings.TrimSpace(ep.BaseURL) != "" {
+						chosenBase = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+
+		ctxWin := entry.ContextWindow
+		if ctxWin == 0 && entry.Limit != nil && entry.Limit.Context > 0 {
+			ctxWin = entry.Limit.Context
+		}
+		effort := entry.Effort
+		if effort == nil && entry.Capabilities != nil && entry.Capabilities.Reasoning != nil && len(entry.Capabilities.Reasoning.Effort) > 0 {
+			effort = &ModelEffortCfg{
+				SupportedLevels: entry.Capabilities.Reasoning.Effort,
+				DefaultLevel:    "high",
+			}
+		}
+
+		models = append(models, ModelInfo{
+			ID:            FormatModelRef(providerID, entry.ID),
+			Provider:      providerID,
+			API:           chosenAPI,
+			BaseURL:       chosenBase,
+			Name:          entry.Name,
+			ContextWindow: ctxWin,
+			Effort:        effort,
+		})
+	}
+	return models, nil
+}
+
+func providerDisplayName(p ProviderConfig) string {
+	if strings.TrimSpace(p.Name) != "" {
+		return p.Name
+	}
+	return p.ID
+}
+
+func applyProviderHeaders(req *http.Request, prov ProviderConfig, sessionID string) {
+	for k, v := range prov.ExtraHeaders {
+		req.Header.Set(k, v)
+	}
+	if prov.RequireSession && sessionID != "" {
+		req.Header.Set("x-opencode-session", sessionID)
+	}
 }
 
 // ChatOptions overrides per-request parameters without mutating Client defaults,
@@ -173,7 +479,7 @@ type ChatOptions struct {
 	ThinkingEffort string
 }
 
-// StreamChat sends a streaming chat completion request and returns the assembled
+// StreamChat sends a streaming completion request and returns the assembled
 // assistant message (including reasoning_content and tool_calls) plus finish_reason.
 func (c *Client) StreamChat(
 	ctx context.Context,
@@ -184,8 +490,9 @@ func (c *Client) StreamChat(
 	return c.StreamChatWithOptions(ctx, messages, tools, ChatOptions{}, cb)
 }
 
-// StreamChatWithOptions sends a streaming chat completion request with optional
-// per-request model and thinking-effort overrides.
+// StreamChatWithOptions dispatches a streaming completion request to the appropriate
+// provider and wire protocol adapter (Chat Completions, Anthropic Messages, OpenAI
+// Responses, or Google Gemini) without mutating Client defaults.
 func (c *Client) StreamChatWithOptions(
 	ctx context.Context,
 	messages []Message,
@@ -193,164 +500,33 @@ func (c *Client) StreamChatWithOptions(
 	opts ChatOptions,
 	cb StreamCallbacks,
 ) (Message, string, error) {
-	model := c.Model()
+	modelRef := c.Model()
 	if norm := NormalizeModelID(opts.Model); norm != "" {
-		model = norm
+		modelRef = norm
 	}
 	effort := c.ThinkingEffort()
 	if strings.TrimSpace(opts.ThinkingEffort) != "" {
 		effort = NormalizeEffort(opts.ThinkingEffort)
 	}
 
-	var thinkingCfg *ThinkingConfig
-	apiEffort := effort
-	if effort == "off" || effort == "none" {
-		thinkingCfg = &ThinkingConfig{Type: "disabled"}
-		apiEffort = "none"
-	} else {
-		thinkingCfg = &ThinkingConfig{Type: "enabled"}
-	}
-
-	reqBody := ChatRequest{
-		Model:           model,
-		Messages:        messages,
-		Tools:           tools,
-		Thinking:        thinkingCfg,
-		ReasoningEffort: apiEffort,
-		Stream:          true,
-		StreamOptions:   &StreamOptions{IncludeUsage: true},
-	}
-
-	payload, err := json.Marshal(reqBody)
+	providerID, wireModel := SplitModelRef(modelRef)
+	prov, sessionID, err := c.lookupProvider(providerID)
 	if err != nil {
-		return Message{}, "", fmt.Errorf("marshal chat request: %w", err)
+		return Message{}, "", err
+	}
+	if prov.APIKey == "" {
+		return Message{}, "", fmt.Errorf("no %s API key configured — run /login %s", providerDisplayName(prov), prov.ID)
 	}
 
-	apiKey := c.APIKey()
-	if apiKey == "" {
-		return Message{}, "", fmt.Errorf("no DeepSeek API key configured — run /login or set DEEPSEEK_API_KEY")
+	route := c.resolveModelRoute(modelRef, prov, wireModel)
+	switch route.API {
+	case APIAnthropicMessages:
+		return c.streamAnthropicMessages(ctx, prov, route.BaseURL, sessionID, wireModel, effort, messages, tools, cb)
+	case APIOpenAIResponses:
+		return c.streamOpenAIResponses(ctx, prov, route.BaseURL, sessionID, wireModel, effort, messages, tools, cb)
+	case APIGoogleGemini:
+		return c.streamGoogleGemini(ctx, prov, route.BaseURL, sessionID, wireModel, effort, messages, tools, cb)
+	default:
+		return c.streamChatCompletions(ctx, prov, route.BaseURL, sessionID, wireModel, effort, messages, tools, cb)
 	}
-
-	url := c.baseURL + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return Message{}, "", fmt.Errorf("create http request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return Message{}, "", fmt.Errorf("deepseek api request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return Message{}, "", fmt.Errorf("deepseek api error (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var (
-		reasoningBuf strings.Builder
-		contentBuf   strings.Builder
-		finishReason string
-		toolCallsMap = make(map[int]*ToolCall)
-	)
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			break
-		}
-
-		var chunk StreamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
-		}
-
-		if chunk.Usage != nil && cb.OnUsage != nil {
-			cb.OnUsage(*chunk.Usage)
-		}
-
-		if len(chunk.Choices) == 0 {
-			continue
-		}
-		choice := chunk.Choices[0]
-		delta := choice.Delta
-
-		if delta.ReasoningContent != "" {
-			reasoningBuf.WriteString(delta.ReasoningContent)
-			if cb.OnReasoningDelta != nil {
-				cb.OnReasoningDelta(delta.ReasoningContent)
-			}
-		}
-
-		if delta.Content != "" {
-			contentBuf.WriteString(delta.Content)
-			if cb.OnContentDelta != nil {
-				cb.OnContentDelta(delta.Content)
-			}
-		}
-
-		for _, tcDelta := range delta.ToolCalls {
-			tc, ok := toolCallsMap[tcDelta.Index]
-			if !ok {
-				tc = &ToolCall{Type: "function"}
-				toolCallsMap[tcDelta.Index] = tc
-			}
-			if tcDelta.ID != "" {
-				tc.ID = tcDelta.ID
-			}
-			if tcDelta.Type != "" {
-				tc.Type = tcDelta.Type
-			}
-			if tcDelta.Function.Name != "" {
-				tc.Function.Name += tcDelta.Function.Name
-			}
-			if tcDelta.Function.Arguments != "" {
-				tc.Function.Arguments += tcDelta.Function.Arguments
-			}
-		}
-
-		if choice.FinishReason != nil && *choice.FinishReason != "" {
-			finishReason = *choice.FinishReason
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return Message{}, "", fmt.Errorf("read stream: %w", err)
-	}
-
-	var toolCalls []ToolCall
-	if len(toolCallsMap) > 0 {
-		indices := make([]int, 0, len(toolCallsMap))
-		for idx := range toolCallsMap {
-			indices = append(indices, idx)
-		}
-		sort.Ints(indices)
-		for _, idx := range indices {
-			toolCalls = append(toolCalls, *toolCallsMap[idx])
-		}
-	}
-
-	msg := Message{
-		Role:             "assistant",
-		Content:          contentBuf.String(),
-		ReasoningContent: reasoningBuf.String(),
-		ToolCalls:        toolCalls,
-	}
-
-	return msg, finishReason, nil
 }

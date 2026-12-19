@@ -169,15 +169,39 @@ func (a *Agent) SetThinkingEffort(level string) {
 	a.client.SetThinkingEffort(level)
 }
 
-// HasAPIKey reports whether the underlying LLM client has a non-empty API key configured.
+// HasAPIKey reports whether the active model's provider has a non-empty API key configured.
 func (a *Agent) HasAPIKey() bool {
 	return a.client != nil && a.client.HasAPIKey()
 }
 
-// SetAPIKey updates the underlying LLM client's API key at runtime (e.g. after /login).
+// HasAnyAPIKey reports whether at least one configured provider has an API key.
+func (a *Agent) HasAnyAPIKey() bool {
+	return a.client != nil && a.client.HasAnyAPIKey()
+}
+
+// HasProviderAPIKey reports whether a specific provider has an API key configured.
+func (a *Agent) HasProviderAPIKey(providerID string) bool {
+	return a.client != nil && a.client.HasProviderAPIKey(providerID)
+}
+
+// SetAPIKey updates the default (DeepSeek) provider's API key at runtime.
 func (a *Agent) SetAPIKey(key string) {
 	if a.client != nil {
 		a.client.SetAPIKey(key)
+	}
+}
+
+// SetProviderAPIKey updates a specific provider's API key at runtime (e.g. after /login).
+func (a *Agent) SetProviderAPIKey(providerID, key string) {
+	if a.client != nil {
+		a.client.SetProviderAPIKey(providerID, key)
+	}
+}
+
+// SetSessionID updates the conversation routing session ID (sent via x-opencode-session).
+func (a *Agent) SetSessionID(id string) {
+	if a.client != nil {
+		a.client.SetSessionID(id)
 	}
 }
 
@@ -213,9 +237,14 @@ func FormatBackgroundWakePrompt(jobs []bgjob.Job) string {
 	return b.String()
 }
 
-// ListModels fetches available models from the DeepSeek API.
+// ListModels fetches available models across all authenticated providers.
 func (a *Agent) ListModels(ctx context.Context) ([]llm.ModelInfo, error) {
 	return a.client.ListModels(ctx)
+}
+
+// ListProviderModels fetches available chat-completions models for one provider.
+func (a *Agent) ListProviderModels(ctx context.Context, providerID string) ([]llm.ModelInfo, error) {
+	return a.client.ListProviderModels(ctx, providerID)
 }
 
 // RunTurn executes a full user turn without live steering (used by headless mode and tests).
@@ -298,7 +327,7 @@ func (a *Agent) RunTurnWithOptions(ctx context.Context, userPrompt string, event
 				}
 				if u.PromptTokens > 0 {
 					a.lastPromptTokens = u.PromptTokens
-					a.lastCacheHitTokens = u.PromptCacheHitTokens
+					a.lastCacheHitTokens = u.EffectiveCacheHitTokens()
 				}
 			},
 		})

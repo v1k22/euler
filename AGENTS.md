@@ -62,8 +62,10 @@ echo "list go files" | ./euler -p -
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `DEEPSEEK_API_KEY` | No* | — | DeepSeek API bearer token (optional if configured via `/login` in `~/.euler/auth.json`; required for headless `-p` if not logged in). |
+| `DEEPSEEK_API_KEY` | No* | — | DeepSeek API bearer token (optional if configured via `/login deepseek` in `~/.euler/auth.json`). |
 | `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Base URL for the OpenAI-compatible DeepSeek API. |
+| `OPENCODE_API_KEY` | No* | — | OpenCode Go API key (optional if configured via `/login opencode-go` in `~/.euler/auth.json`); unlocks all 30 `opencode-go/*` chat models across all 4 wire protocols. |
+| `OPENCODE_GO_BASE_URL` | No | `https://opencode.ai/inference/go/openai/v1` | Base URL for OpenCode Go's OpenAI-compatible endpoint (Anthropic/Google sub-endpoints are auto-discovered via `GET /models` or derived automatically). |
 | `EULER_MODEL` | No | `deepseek-flash` | Model ID to request (e.g., `deepseek-flash`, `deepseek-v4-pro`). Switchable at runtime via `/model`. |
 | `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
 | `EULER_AUTH_FILE` | No | `~/.euler/auth.json` | Optional path to override the `0600` JSON credential store written by `/login`. |
@@ -97,9 +99,14 @@ echo "list go files" | ./euler -p -
     │   ├── config.go          # Env config loader & runtime prompt/system.md loader
     │   └── config_test.go     # Unit tests for prompt/system.md and env override loading
     ├── llm/
-    │   ├── types.go           # Chat completion request, tool schema, and SSE stream chunk types
-    │   ├── client.go          # DeepSeek SSE streaming client (reasoning_content + tool_calls + content)
-    │   └── client_test.go     # Unit tests for SSE delta assembly, effort payloads, & model normalization
+    │   ├── types.go                 # Request/response, tool schema, reasoning/thought signatures, usage/cache, & SSE types
+    │   ├── provider.go              # Multi-provider registry (`deepseek`, `opencode-go`), model routing, & fallbacks
+    │   ├── client.go                # Multi-provider client, dynamic `GET /models` route cache, & protocol dispatcher
+    │   ├── api_chat_completions.go  # OpenAI / DeepSeek Chat Completions SSE wire adapter
+    │   ├── api_anthropic.go         # Anthropic Messages SSE wire adapter (Claude adaptive thinking, Qwen/MiniMax budgets, tool_use)
+    │   ├── api_responses.go         # OpenAI Responses SSE wire adapter (GPT-6/5.6 Luna, Grok 4.7, function_call)
+    │   ├── api_google.go            # Google Gemini `streamGenerateContent?alt=sse` wire adapter (Gemini 4 Argon + thoughtSignature)
+    │   └── client_test.go           # Unit tests across all 4 wire protocols, signatures, routing, usage/cache, & /models discovery
     ├── tool/
     │   ├── bash.go            # Single tool definition (`bash` with optional `background: bool`) & foreground executor
     │   └── bash_test.go       # Unit tests for argument parsing (command + background) & execution
@@ -127,7 +134,7 @@ echo "list go files" | ./euler -p -
     │   └── runner_test.go     # Unit tests for headless runs, model prefix normalization, and -s resume
     ├── termui/
     │   ├── key.go             # Raw-mode CSI/SS3/UTF-8/Kitty & bracketed-paste key decoder
-    │   ├── input.go           # UTF-8 single-line text input widget with readline editing & scroll
+    │   ├── input.go           # UTF-8 word-wrapping text input widget with readline editing, vertical nav, & paste chips
     │   ├── renderer.go        # Synchronized (CSI 2026) differential inline renderer + scrollback commits
     │   ├── app.go             # Raw-mode TTY event loop (SIGWINCH, tick timer, coalesced async events)
     │   └── *_test.go          # Unit tests for key decoding, text input, and differential renderer
@@ -199,12 +206,16 @@ A single Euler session is an append-only **chain**:
   - Once context reaches the active threshold, Euler **lets the current run finish completely** before compacting (and pauses background job wake-ups until compaction completes).
   - Summarizes older messages using `prompt/compact.md` (merging `<previous-summary>` iteratively when present), preserves ~20K recent tokens starting on a clean `user` boundary, persists the compacted chain, and renders a single line in the TUI: `-------- compacted -------` (and on `stderr` in headless mode).
 
-### DeepSeek Thinking Mode Integration
-- Default model is `deepseek-flash` with default thinking effort `high`.
-- Supported thinking effort levels: `off`, `low`, `medium`, `high`, `xhigh`, `max`. Setting `off` sends `"thinking": {"type": "disabled"}` and `"reasoning_effort": "none"`; all other levels send `"thinking": {"type": "enabled"}` and `"reasoning_effort": "<level>"` with `stream: true`.
-- Available models are discovered dynamically via `GET /models` (with built-in fallback options `deepseek-flash` and `deepseek-v4-pro`).
-- The SSE client streams `delta.reasoning_content`, `delta.tool_calls`, and `delta.content` in real time.
-- Assistant messages stored in conversation history preserve both `reasoning_content` and `tool_calls` as required by DeepSeek's multi-turn thinking + tool-calling contract.
+### Multi-Provider & Multi-Protocol Integration
+- Supports both **DeepSeek** direct (`deepseek-flash`, `deepseek-v4-pro`) and **OpenCode Go** (all 30 `opencode-go/<model>` chat models, 32 total across both providers) via 4 isolated wire-protocol SSE adapters in `internal/llm`:
+  - **OpenAI Chat Completions (`api_chat_completions.go`):** DeepSeek direct + 18 OpenCode Go models (`deepseek-v4.1-flash`, `deepseek-v4-pro`, `glm-5.4`, `kimi-k3.1-pro`, `minimax-m4`, etc.).
+  - **Anthropic Messages (`api_anthropic.go`):** 6 OpenCode Go models (`claude-haiku-5-5`, `qwen4-max`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `minimax-m3`).
+  - **OpenAI Responses (`api_responses.go`):** 5 OpenCode Go models (`gpt-6-luna`, `gpt-5.6-luna`, `grok-4.7`, `muse-ember-1.1`, `subq-savant-1.4-free`).
+  - **Google Gemini `generate-content` (`api_google.go`):** `gemini-4-argon` (`streamGenerateContent?alt=sse` with `thoughtSignature` preservation).
+- Default model is `deepseek-flash` (or `opencode-go/deepseek-v4.1-flash` if only `OPENCODE_API_KEY` is configured) with default thinking effort `high`.
+- Supported thinking effort levels: `off`, `low`, `medium`, `high`, `xhigh`, `max`, mapped natively per protocol (DeepSeek `thinking` + `reasoning_effort`, Claude adaptive thinking + `output_config.effort`, non-Claude Anthropic `budget_tokens`, OpenAI Responses `reasoning.{effort,summary}`, Gemini `thinkingConfig.thinkingLevel`). OpenCode Go requests automatically attach `x-opencode-client: euler` and the active session ID in `x-opencode-session` for routing & KV affinity.
+- Available models and per-model API routes (`API`, `BaseURL`) are discovered dynamically via `GET /models` across every authenticated provider (with built-in fallbacks & deterministic headless route inference so `-p` works without a prior `/models` call).
+- Assistant messages stored in conversation history preserve `reasoning_content`, `reasoning_signature` (Anthropic), `tool_calls`, and per-call `thought_signature` (Gemini) across multi-turn tool calls and session resume.
 - If a turn errors or is cancelled mid-flight (`Esc`), the session chain rolls back to the last safe checkpoint (`safeLen` with no orphaned `tool_calls`) so subsequent prompts never hit orphaned `tool_calls` errors.
 
 ### Session Persistence
@@ -218,7 +229,7 @@ A single Euler session is an append-only **chain**:
 Built on Euler's custom inline differential engine (`internal/termui`) with `lipgloss` for adaptive styling and `glamour` for terminal Markdown:
 - **Native Scrollback & Selection:** Runs inline (no alt-screen, no mouse capture), so both native click-and-drag text selection and native mouse-wheel/trackpad scrolling work out of the box. Completed turn blocks flush permanently into native scrollback; only the active streaming block and bottom chrome live in the synchronized (`CSI 2026`) differential view.
 - **Startup Banner & Footer:** Prints Euler's 8-bit pixel-art `EULER` wordmark and active session metadata once on every new session (naturally scrolling off screen as context grows) and keeps active status, model, and thinking effort (`ready · deepseek-flash · thinking: high`) in the bottom footer (with `xhigh`/`max` highlighted in red).
-- **Prompt Bar & Live Steering:** Two full-width horizontal bars (`─`) framing the user input line (with readline shortcuts `Ctrl+A`/`E`/`W`/`U`/`K`, `Alt+←`/`→`, bracketed paste up to 1MB, and automatic atomic `[pasted N lines]` / `[pasted N chars]` collapsing for multi-line or long pastes — keeping the prompt bar and blue `❯` scrollback line compact while sending the exact verbatim multi-line text to the model). The prompt bar stays live and editable during active turns so pressing `Enter` submits a steering message (shown as `↳ steering: ...` until delivered at the next post-tool / post-answer boundary in the chain).
+- **Prompt Bar & Live Steering:** Two full-width horizontal bars (`─`) framing a **word-wrapping** user input area that automatically expands downward onto continuation lines aligned under `❯ ` (with `↑`/`↓` navigating wrapped lines before prompt history, readline shortcuts `Ctrl+A`/`E`/`W`/`U`/`K`, `Alt+←`/`→`, bracketed paste up to 1MB, and automatic atomic `[pasted N lines]` / `[pasted N chars]` collapsing for multi-line or long pastes — keeping the prompt bar and blue `❯` scrollback line compact while sending the exact verbatim multi-line text to the model). The prompt bar stays live and editable during active turns so pressing `Enter` submits a steering message (shown as `↳ steering: ...` until delivered at the next post-tool / post-answer boundary in the chain).
 - **Background Commands Strip:** While any `bash` job with `background: true` is running, active background commands appear directly below the prompt's bottom horizontal bar (`─`) with **1 trimmed line per job** (`⠋ bg-1 · 3s · <command>...`), closed by a single matching horizontal bar (`─`) right above the footer (`─ / input / ─ / bg-1 \n bg-2 / ─ / footer`), disappearing automatically once all jobs finish and wake Euler.
 - **User Prompts:** Styled in blue (`#60A5FA` dark / `#1D4ED8` light) both while typing and in scrollback, with a horizontal divider (`─`) separating each new user prompt from the preceding `[user, assistant]` pair.
 - **Live Turn Blocks & Inner-Chain Views (`/views`):**
@@ -276,4 +287,5 @@ EULER_LIVE_TEST=1 go test -v ./internal/agent -run TestLiveDeepSeekEndToEnd
 - Always update `AGENTS.md` after adding tools, changing UI layout/keybindings, modifying model/provider behavior, or restructuring packages.
 - **Design Decisions Rule:** Always record meaningful architectural, library, UI, model, or protocol decisions as numbered entries in `doc/design.md` (with context, options considered, decision, rationale, and revisit criteria). When a previous decision is superseded or revised, update `doc/design.md` accordingly.
 - **Headless Mode Compatibility Rule:** Going forward, always keep headless mode (`euler -p "..."`, `--model`, `--effort`, `-s <id>`) fully working alongside every new feature or refactor. Headless `stdout` must emit Euler's final answer cleanly (keeping session ID, thinking/tool progress, and diagnostics on `stderr`), and headless sessions must remain fully interchangeable with TUI `/resume` and `-s <id>`.
+- **Secret Scan Before Push Rule:** Before every `git commit` / `git push`, always scan tracked and staged files (and `.git/config`) for secrets (API keys like `sk-...`, GitHub tokens `ghp_...` / `github_pat_...`, private keys, credentials). Never embed tokens in remote URLs or commit secret files.
 - Keep `go vet ./...` and `go test ./...` passing before finishing any change.

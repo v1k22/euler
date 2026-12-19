@@ -99,6 +99,10 @@ func main() {
 	if apiKey == "" {
 		apiKey = cfg.APIKey
 	}
+	opencodeKey, _ := authStore.ResolveAPIKey(auth.ProviderOpenCodeGo, "OPENCODE_API_KEY")
+	if opencodeKey == "" {
+		opencodeKey = cfg.OpenCodeAPIKey
+	}
 
 	store, err := session.NewStore(cfg.SessionsDir)
 	if err != nil {
@@ -123,6 +127,8 @@ func main() {
 	activeModel := llm.NormalizeModelID(cfg.Model)
 	if modelOverride != "" {
 		activeModel = modelOverride
+	} else if !cfg.ModelFromEnv && apiKey == "" && opencodeKey != "" {
+		activeModel = "opencode-go/deepseek-v4.1-flash"
 	}
 	activeEffort := llm.NormalizeEffort(cfg.ThinkingEffort)
 	if effortOverride != "" {
@@ -134,6 +140,14 @@ func main() {
 	systemPrompt := cfg.SystemPrompt + skills.FormatForSystemPrompt(discoveredSkills)
 
 	client := llm.NewClient(cfg.BaseURL, apiKey, activeModel, activeEffort)
+	client.RegisterProvider(llm.ProviderConfig{
+		ID:             llm.ProviderOpenCodeGo,
+		Name:           "OpenCode Go",
+		BaseURL:        cfg.OpenCodeGoBaseURL,
+		APIKey:         opencodeKey,
+		ExtraHeaders:   map[string]string{"x-opencode-client": "euler"},
+		RequireSession: true,
+	})
 	ag := agent.New(client, systemPrompt)
 	ag.SetCompactPrompt(cfg.CompactPrompt)
 	ag.SetEnhancedPrompt(cfg.EnhancedPrompt)
@@ -143,8 +157,9 @@ func main() {
 	ag.SetBackgroundManager(bgMgr)
 
 	if opts.promptSet {
-		if apiKey == "" {
-			fmt.Fprintln(os.Stderr, "euler: no DeepSeek API key configured (run `./euler` and use /login, or export DEEPSEEK_API_KEY)")
+		if !ag.HasAPIKey() {
+			prov, _ := llm.SplitModelRef(activeModel)
+			fmt.Fprintf(os.Stderr, "euler: no %s API key configured (run `./euler` and use /login %s, or export DEEPSEEK_API_KEY / OPENCODE_API_KEY)\n", prov, prov)
 			os.Exit(1)
 		}
 		prompt := opts.prompt

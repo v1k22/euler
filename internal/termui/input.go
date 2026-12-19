@@ -31,14 +31,17 @@ type TextInput struct {
 	CursorStyle         lipgloss.Style
 	EchoMask            rune // when non-zero (e.g. '•'), masks rendered characters in View()
 	CollapseLargePastes bool // when true, multi-line or long pastes collapse into atomic "[pasted N lines]" chips
+	Wrap                bool // when true, soft-wraps long text across multiple visual lines instead of horizontal scrolling
+	MaxVisibleLines     int  // optional cap on visible wrapped lines when Wrap is true (0 = unlimited)
 	CharLimit           int
 	Width               int
 
-	runes   []rune
-	pastes  []pasteChunk
-	cursor  int
-	offset  int
-	focused bool
+	runes      []rune
+	pastes     []pasteChunk
+	cursor     int
+	offset     int
+	scrollLine int
+	focused    bool
 }
 
 // NewTextInput creates a TextInput with sensible defaults.
@@ -107,6 +110,7 @@ func (t *TextInput) pasteAt(r rune) (pasteChunk, bool) {
 
 func (t *TextInput) SetValue(s string) {
 	t.pastes = nil
+	t.scrollLine = 0
 	r := []rune(s)
 	if t.CharLimit > 0 && len(r) > t.CharLimit {
 		r = r[:t.CharLimit]
@@ -121,6 +125,38 @@ func (t *TextInput) SetValue(s string) {
 func (t *TextInput) CursorEnd() {
 	t.cursor = len(t.runes)
 	t.clampOffset()
+}
+
+// MoveUp moves the cursor up one wrapped visual line (preserving visual column) when
+// Wrap is enabled and the cursor is below the first line. Returns true if moved.
+func (t *TextInput) MoveUp() bool {
+	if !t.Wrap || len(t.runes) == 0 {
+		return false
+	}
+	lines := t.wrapLines()
+	curLine, curCol := t.cursorLineCol(lines)
+	if curLine <= 0 {
+		return false
+	}
+	t.cursor = t.indexAtVisualCol(lines[curLine-1], curCol)
+	t.clampOffset()
+	return true
+}
+
+// MoveDown moves the cursor down one wrapped visual line (preserving visual column) when
+// Wrap is enabled and the cursor is above the last line. Returns true if moved.
+func (t *TextInput) MoveDown() bool {
+	if !t.Wrap || len(t.runes) == 0 {
+		return false
+	}
+	lines := t.wrapLines()
+	curLine, curCol := t.cursorLineCol(lines)
+	if curLine >= len(lines)-1 {
+		return false
+	}
+	t.cursor = t.indexAtVisualCol(lines[curLine+1], curCol)
+	t.clampOffset()
+	return true
 }
 
 // HandleKey applies a KeyEvent to the text input. Returns true if state changed.
@@ -344,7 +380,108 @@ func (t *TextInput) sliceDisplayWidth(rs []rune) int {
 	return w
 }
 
+type wrappedLine struct {
+	start int
+	end   int
+}
+
+func (t *TextInput) wrapLines() []wrappedLine {
+	if len(t.runes) == 0 {
+		return []wrappedLine{{start: 0, end: 0}}
+	}
+	maxCols := t.visibleCols()
+	var lines []wrappedLine
+
+	for pos := 0; pos < len(t.runes); {
+		i := pos
+		used := 0
+		lastBreak := -1
+		for i < len(t.runes) {
+			rw := t.tokenWidth(t.runes[i])
+			if used+rw > maxCols {
+				if i == pos {
+					// Single token wider than maxCols: consume it so progress is guaranteed.
+					i++
+				} else if lastBreak > pos {
+					i = lastBreak
+				}
+				break
+			}
+			used += rw
+			i++
+			if unicode.IsSpace(t.runes[i-1]) {
+				lastBreak = i
+			}
+		}
+		lines = append(lines, wrappedLine{start: pos, end: i})
+		pos = i
+	}
+
+	// If the final visual line is completely full, open a fresh trailing line for the
+	// cursor at len(t.runes) so the cursor moves cleanly onto column 0 of the next line.
+	last := lines[len(lines)-1]
+	if t.sliceDisplayWidth(t.runes[last.start:last.end]) >= maxCols {
+		lines = append(lines, wrappedLine{start: len(t.runes), end: len(t.runes)})
+	}
+	return lines
+}
+
+func (t *TextInput) cursorLineCol(lines []wrappedLine) (lineIdx, col int) {
+	if len(lines) == 0 {
+		return 0, 0
+	}
+	for i, ln := range lines {
+		if t.cursor >= ln.start && t.cursor < ln.end {
+			return i, t.sliceDisplayWidth(t.runes[ln.start:t.cursor])
+		}
+		if i == len(lines)-1 && t.cursor == ln.end {
+			return i, t.sliceDisplayWidth(t.runes[ln.start:ln.end])
+		}
+	}
+	last := lines[len(lines)-1]
+	return len(lines) - 1, t.sliceDisplayWidth(t.runes[last.start:last.end])
+}
+
+func (t *TextInput) indexAtVisualCol(ln wrappedLine, targetCol int) int {
+	used := 0
+	for i := ln.start; i < ln.end; i++ {
+		rw := t.tokenWidth(t.runes[i])
+		if used+rw > targetCol {
+			return i
+		}
+		used += rw
+	}
+	// If this is not the end of the entire buffer, keep cursor on this line rather than
+	// landing on the first rune of the next line (ln.end == next.start).
+	if ln.end < len(t.runes) && ln.end > ln.start {
+		return ln.end - 1
+	}
+	return ln.end
+}
+
 func (t *TextInput) clampOffset() {
+	if t.Wrap {
+		lines := t.wrapLines()
+		curLine, _ := t.cursorLineCol(lines)
+		if t.MaxVisibleLines > 0 && len(lines) > t.MaxVisibleLines {
+			if curLine < t.scrollLine {
+				t.scrollLine = curLine
+			} else if curLine >= t.scrollLine+t.MaxVisibleLines {
+				t.scrollLine = curLine - t.MaxVisibleLines + 1
+			}
+			maxScroll := len(lines) - t.MaxVisibleLines
+			if t.scrollLine > maxScroll {
+				t.scrollLine = maxScroll
+			}
+			if t.scrollLine < 0 {
+				t.scrollLine = 0
+			}
+		} else {
+			t.scrollLine = 0
+		}
+		return
+	}
+
 	if t.offset > t.cursor {
 		t.offset = t.cursor
 	}
@@ -357,7 +494,30 @@ func (t *TextInput) clampOffset() {
 	}
 }
 
+func (t TextInput) renderRange(start, stop int) string {
+	var out strings.Builder
+	var plain strings.Builder
+	flushPlain := func() {
+		if plain.Len() > 0 {
+			out.WriteString(t.TextStyle.Render(plain.String()))
+			plain.Reset()
+		}
+	}
+	for i := start; i < stop; i++ {
+		txt, isPaste := t.tokenDisplay(t.runes[i])
+		if isPaste {
+			flushPlain()
+			out.WriteString(t.PasteStyle.Render(txt))
+		} else {
+			plain.WriteString(txt)
+		}
+	}
+	flushPlain()
+	return out.String()
+}
+
 // View renders the prompt, visible text (or placeholder), collapsed paste chips, and styled block cursor.
+// When Wrap is enabled, long text soft-wraps cleanly across multiple lines aligned under the prompt.
 func (t TextInput) View() string {
 	prompt := t.PromptStyle.Render(t.Prompt)
 
@@ -372,6 +532,10 @@ func (t TextInput) View() string {
 		first := t.CursorStyle.Reverse(true).Render(string(ph[0]))
 		rest := t.PlaceholderStyle.Render(truncateRunesToCols(ph[1:], t.visibleCols()-runewidth.RuneWidth(ph[0])))
 		return prompt + first + rest
+	}
+
+	if t.Wrap {
+		return t.viewWrapped(prompt)
 	}
 
 	t.clampOffset()
@@ -393,30 +557,8 @@ func (t TextInput) View() string {
 		end++
 	}
 
-	renderRange := func(start, stop int) string {
-		var out strings.Builder
-		var plain strings.Builder
-		flushPlain := func() {
-			if plain.Len() > 0 {
-				out.WriteString(t.TextStyle.Render(plain.String()))
-				plain.Reset()
-			}
-		}
-		for i := start; i < stop; i++ {
-			txt, isPaste := t.tokenDisplay(t.runes[i])
-			if isPaste {
-				flushPlain()
-				out.WriteString(t.PasteStyle.Render(txt))
-			} else {
-				plain.WriteString(txt)
-			}
-		}
-		flushPlain()
-		return out.String()
-	}
-
 	if !t.focused {
-		return prompt + renderRange(t.offset, end)
+		return prompt + t.renderRange(t.offset, end)
 	}
 
 	cursorIdx := t.cursor
@@ -427,17 +569,71 @@ func (t TextInput) View() string {
 		cursorIdx = end
 	}
 
-	before := renderRange(t.offset, cursorIdx)
+	before := t.renderRange(t.offset, cursorIdx)
 	var cursorCell, after string
 	if cursorIdx < len(t.runes) && cursorIdx < end {
 		txt, _ := t.tokenDisplay(t.runes[cursorIdx])
 		cursorCell = t.CursorStyle.Reverse(true).Render(txt)
-		after = renderRange(cursorIdx+1, end)
+		after = t.renderRange(cursorIdx+1, end)
 	} else {
 		cursorCell = t.CursorStyle.Reverse(true).Render(" ")
 	}
 
 	return prompt + before + cursorCell + after
+}
+
+func (t TextInput) viewWrapped(prompt string) string {
+	t.clampOffset()
+	lines := t.wrapLines()
+	curLine, _ := t.cursorLineCol(lines)
+
+	startLine := 0
+	endLine := len(lines)
+	if t.MaxVisibleLines > 0 && len(lines) > t.MaxVisibleLines {
+		startLine = t.scrollLine
+		if startLine < 0 {
+			startLine = 0
+		}
+		if startLine+t.MaxVisibleLines > len(lines) {
+			startLine = len(lines) - t.MaxVisibleLines
+		}
+		endLine = startLine + t.MaxVisibleLines
+	}
+
+	indent := strings.Repeat(" ", runewidth.StringWidth(t.Prompt))
+	rendered := make([]string, 0, endLine-startLine)
+	for li := startLine; li < endLine; li++ {
+		ln := lines[li]
+		prefix := indent
+		if li == 0 {
+			prefix = prompt
+		}
+
+		if !t.focused || li != curLine {
+			rendered = append(rendered, prefix+t.renderRange(ln.start, ln.end))
+			continue
+		}
+
+		cursorIdx := t.cursor
+		if cursorIdx < ln.start {
+			cursorIdx = ln.start
+		}
+		if cursorIdx > ln.end {
+			cursorIdx = ln.end
+		}
+
+		before := t.renderRange(ln.start, cursorIdx)
+		var cursorCell, after string
+		if cursorIdx < ln.end {
+			txt, _ := t.tokenDisplay(t.runes[cursorIdx])
+			cursorCell = t.CursorStyle.Reverse(true).Render(txt)
+			after = t.renderRange(cursorIdx+1, ln.end)
+		} else {
+			cursorCell = t.CursorStyle.Reverse(true).Render(" ")
+		}
+		rendered = append(rendered, prefix+before+cursorCell+after)
+	}
+	return strings.Join(rendered, "\n")
 }
 
 func truncateRunesToCols(rs []rune, maxCols int) string {

@@ -1460,3 +1460,44 @@ func TestLoginAndLogoutFlowWithDeepSeekAPIKey(t *testing.T) {
 		t.Fatalf("expected auth.json cleared after /logout, got %q", key)
 	}
 }
+
+func TestPromptBarWordWrapsAndExpandsHorizontalBars(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(50, 24)
+	app.OnResize(50, 24, ctx)
+
+	longPrompt := "Please inspect the repository layout and summarize every package cleanly for me"
+	typeText(app, ctx, longPrompt)
+
+	view := xansi.Strip(app.View())
+	bar := strings.Repeat("─", 50)
+	lines := strings.Split(view, "\n")
+
+	firstBar, secondBar := -1, -1
+	for i, ln := range lines {
+		if ln == bar {
+			if firstBar < 0 {
+				firstBar = i
+			} else if secondBar < 0 {
+				secondBar = i
+			}
+		}
+	}
+	if firstBar < 0 || secondBar < 0 {
+		t.Fatalf("expected two horizontal bars around wrapped input\nview:\n%s", view)
+	}
+	inputLineCount := secondBar - firstBar - 1
+	if inputLineCount < 2 {
+		t.Fatalf("expected two horizontal bars to expand to >=2 input lines, got %d\nview:\n%s", inputLineCount, view)
+	}
+	// Continuation line must be indented cleanly under " ❯ ".
+	if !strings.HasPrefix(lines[firstBar+1], " ❯ ") || !strings.HasPrefix(lines[firstBar+2], "   ") {
+		t.Fatalf("expected aligned continuation indent under ' ❯ ':\n%s\n%s", lines[firstBar+1], lines[firstBar+2])
+	}
+	// Full text remains visible (no horizontal clipping of the start or end).
+	inputBlock := strings.Join(lines[firstBar+1:secondBar], " ")
+	if !strings.Contains(inputBlock, "Please inspect") || !strings.Contains(inputBlock, "for me") {
+		t.Fatalf("expected both beginning and end of prompt visible across wrapped lines\ninput:\n%s", inputBlock)
+	}
+}

@@ -196,6 +196,9 @@ func (m *App) saveCurrentSession(ctx *termui.Context) {
 	if m.sessionID == "" {
 		m.sessionID = session.NewID(now)
 		m.sessionCreatedAt = now
+		if m.agent != nil {
+			m.agent.SetSessionID(m.sessionID)
+		}
 	}
 	if m.sessionCreatedAt.IsZero() {
 		m.sessionCreatedAt = now
@@ -240,6 +243,7 @@ func (m *App) handleNewCommand(ctx *termui.Context) {
 	}
 	if m.agent != nil {
 		m.agent.Reset()
+		m.agent.SetSessionID("")
 	}
 
 	m.sessionID = ""
@@ -384,6 +388,7 @@ func (m *App) applyResumedSession(sess session.Session, ctx *termui.Context) {
 	m.sessionTitle = sess.Title
 	m.sessionCreatedAt = sess.CreatedAt
 
+	m.agent.SetSessionID(sess.ID)
 	m.agent.SetHistory(sess.Messages)
 	if sess.Model != "" {
 		m.modelName = sess.Model

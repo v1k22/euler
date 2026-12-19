@@ -22,7 +22,7 @@ var slashCommands = []slashCommand{
 	{
 		name:        "/login",
 		usage:       "[provider]",
-		description: "Configure provider API key (DeepSeek)",
+		description: "Configure provider API key (DeepSeek, OpenCode Go)",
 	},
 	{
 		name:        "/logout",

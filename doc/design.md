@@ -270,3 +270,29 @@ This document records numbered architectural and technical design decisions for 
   - Implement `/login` (extensible provider selector -> masked key prompt -> `0600` atomic save -> async `GET /models` verification) and `/logout` in `internal/tui/login_ui.go`.
 - **Rationale:** Zero-friction onboarding for new users, matches Pi's battle-tested `auth.json` pattern, keeps secrets masked in the terminal and `0600` on disk, stays extensible for future providers, and works identically in interactive TUI and headless `-p` modes.
 - **Revisit If:** We add multi-provider support (OpenAI, Anthropic, Google, local OpenAI-compatible endpoints) or OAuth login flows.
+
+---
+
+## Decision 018: Multi-Provider, Multi-Protocol `internal/llm` Architecture & Full OpenCode Go Integration
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** The user subscribes to **OpenCode Go** (`OPENCODE_API_KEY`) and wants Euler to support **all 30 OpenCode Go chat models** cleanly without bolting hacks onto the single-provider DeepSeek client. Inspection of Pi's `opencode-go` implementation and live probing of `https://opencode.ai/inference/go/openai/v1/models` revealed 30 `type == "chat"` models across 4 distinct wire protocols (plus 5 `decision` and 3 `embedding` non-chat entries):
+  1. **OpenAI Chat Completions** (`/inference/go/openai/v1/chat/completions`, 18 models): `deepseek-v4.1-flash`, `deepseek-v4-pro`, `glm-5.4`, `kimi-k3.1-pro`, `minimax-m4`, etc.
+  2. **Anthropic Messages** (`/inference/go/anthropic/v1/messages`, 6 models): `claude-haiku-5-5`, `qwen4-max`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `minimax-m3`.
+  3. **OpenAI Responses** (`/inference/go/openai/v1/responses`, 5 models): `gpt-6-luna`, `gpt-5.6-luna`, `grok-4.7`, `muse-ember-1.1`, `subq-savant-1.4-free`.
+  4. **Google Gemini `generate-content`** (`/inference/go/google/v1beta/models/<id>:streamGenerateContent?alt=sse`, 1 model): `gemini-4-argon`.
+  - Every OpenCode Go inference request **requires** `x-opencode-session: <session-id>` (and uses `x-opencode-client: euler`).
+  - Anthropic Claude models require signed `thinking` blocks on history replay (`signature_delta`), while Gemini models require `thoughtSignature` preservation on `functionCall` parts across multi-turn tool loops.
+- **Decision:**
+  - Refactor `internal/llm` into a clean provider registry (`provider.go`) plus 4 isolated per-protocol SSE wire adapters:
+    - `api_chat_completions.go` (DeepSeek direct + OpenCode Go `chat-completions`)
+    - `api_anthropic.go` (Anthropic Messages: `x-api-key`, `anthropic-version: 2023-06-01`, Claude adaptive thinking + `output_config.effort`, non-Claude `budget_tokens`, `thinking_delta`/`signature_delta`/`input_json_delta`, `tool_use`/`tool_result`)
+    - `api_responses.go` (OpenAI Responses: `instructions`, `function_call`/`function_call_output`, `reasoning.{effort,summary}`, `response.reasoning_summary_text.delta`, `response.output_text.delta`, `response.completed` usage + `cached_tokens`)
+    - `api_google.go` (Google Gemini `streamGenerateContent?alt=sse`: `x-goog-api-key`, `systemInstruction`, `functionDeclarations`, `thinkingConfig`, `thought`/`thoughtSignature` capture & replay, `functionResponse`, `usageMetadata`)
+  - Add `ReasoningSignature` on `llm.Message` and `ThoughtSignature` on `llm.ToolCall` (persisted automatically in session JSON, stripped cleanly on OpenAI Chat Completions wire payloads).
+  - Cache per-model `ModelRoute{API, BaseURL}` from `GET /models` (accepting all 4 chat protocols in preference order `chat-completions`, `messages`, `responses`, `generate-content`) with a deterministic fallback `inferOpenCodeGoRoute` so headless `-p` works immediately without a prior `GET /models` round-trip.
+  - Keep bare model IDs (e.g., `deepseek-flash`) and `deepseek/...` routed to `ProviderDeepSeek` for 100% backward compatibility; route `opencode-go/<model>` to `ProviderOpenCodeGo` with `x-opencode-client: euler` and `x-opencode-session: <euler-session-id>`.
+  - Add `OpenCode Go` (`opencode-go`, `OPENCODE_API_KEY`) to `internal/auth`, `internal/config`, `main.go`, and TUI `/login` & `/logout`.
+- **Rationale:** Clean separation of protocol adapters in `internal/llm`, unlocks all 30 OpenCode Go chat models (32 total with DeepSeek direct) with full streaming reasoning, `bash` tool calling, cache token accounting, and session persistence, zero breaking changes to DeepSeek or existing sessions, and identical behavior in interactive TUI and headless (`-p`) modes.
+- **Revisit If:** We later add direct first-party Anthropic, OpenAI, or Google provider entries in `/login` (all 4 wire adapters are already reusable as-is!).
