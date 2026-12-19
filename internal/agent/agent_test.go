@@ -381,3 +381,39 @@ func TestAgentBackgroundBashReturnsImmediately(t *testing.T) {
 		t.Fatal("timed out waiting for background job completion")
 	}
 }
+
+func TestAgentNoHardToolIterationCap(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n <= 30 {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_%d\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n", n)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Completed 30 tool steps.\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	ag := New(llm.NewClient(srv.URL, "k", "deepseek-flash", "high"), "You are Euler.")
+	events := make(chan Event, 256)
+	go func() {
+		defer close(events)
+		ag.RunTurn(context.Background(), "run 30 steps", events)
+	}()
+
+	var finalAnswer strings.Builder
+	for ev := range events {
+		if ev.Type == EventError {
+			t.Fatalf("unexpected error after %d calls: %v", calls.Load(), ev.Err)
+		}
+		if ev.Type == EventAnswerDelta {
+			finalAnswer.WriteString(ev.Text)
+		}
+	}
+	if calls.Load() != 31 || finalAnswer.String() != "Completed 30 tool steps." {
+		t.Fatalf("expected 31 LLM calls and final answer, got calls=%d answer=%q", calls.Load(), finalAnswer.String())
+	}
+}

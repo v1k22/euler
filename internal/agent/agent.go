@@ -12,8 +12,6 @@ import (
 	"euler/internal/tool"
 )
 
-const maxIterations = 25
-
 // EventType identifies a lifecycle event emitted during an agent turn.
 type EventType int
 
@@ -338,7 +336,7 @@ func (a *Agent) RunTurnWithOptions(ctx context.Context, userPrompt string, event
 	}
 
 	iter := 0
-	for iter < maxIterations {
+	for {
 		iter++
 		if ctx.Err() != nil {
 			rollback()
@@ -572,11 +570,6 @@ func (a *Agent) RunTurnWithOptions(ctx context.Context, userPrompt string, event
 			injectSteers(steers)
 			iter = 0
 		}
-	}
-
-	events <- Event{
-		Type: EventError,
-		Err:  fmt.Errorf("reached maximum tool iterations (%d)", maxIterations),
 	}
 }
 

@@ -411,3 +411,19 @@ This document records numbered architectural and technical design decisions for 
   - Display loaded context file indicator (`· AGENTS.md` or `· N context files`) in the TUI startup banner (`internal/tui/render_blocks.go`).
 - **Rationale:** Matches Pi's proven ancestor discovery and `<project_context>` structure while adding Euler's `EULER.md` precedence and solving the post-compaction staleness gap cleanly without ever invalidating mid-session KV caches.
 - **Revisit If:** We later add a `--no-context-files` CLI flag or an explicit `/reload` slash command.
+
+---
+
+## Decision 026: Unlimited Agent Tool Loop & OpenAI Responses / ChatGPT Prompt Cache Reuse
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** Two issues surfaced during real multi-step coding sessions on `chatgpt/gpt-6.3-astra`:
+  1. Euler's hardcoded `const maxIterations = 25` in `internal/agent/agent.go` prematurely aborted valid long-horizon `bash` turns.
+  2. OpenAI Responses / ChatGPT Plus OAuth calls reported `0` cached prompt tokens (`cached_tokens: 0`) and `/context` suppressed `cache hit 0%` entirely. Inspecting Pi's `openai-codex-responses` adapter revealed that GPT-6.2+ / GPT-6.3 appends top-level `instructions` *after* `input` (breaking prefix cache reuse across turns) and requires `prompt_cache_key` + `session_id` for replica affinity.
+- **Decision:**
+  - Remove the hardcoded 25-iteration loop cap from `Agent.RunTurnWithOptions` (loop runs until final answer or explicit `Esc` / `context.Context` cancellation, matching Pi).
+  - Update `internal/llm/api_responses.go` to place system messages in a leading `{"role": "developer", "content": ...}` input item instead of top-level `instructions`, attach `prompt_cache_key` (clamped to 64 chars) + `session_id` header, handle `"response.done"` alongside `"response.completed"` / `"response.incomplete"`, and capture `cache_write_tokens`.
+  - Update `/context` (`internal/tui/context_ui.go`) to display `· cache hit X%` whenever `LastPromptTokens > 0` (including `0%` on cold first turns).
+- **Rationale:** Verified live on `chatgpt/gpt-6.3-astra`: Turn 2 jumped from `0%` to `99.0%` prompt cache hit (`2005 / 2026` cached tokens), and complex multi-step tasks are no longer aborted at 25 `bash` calls.
+- **Revisit If:** We later add an optional `/settings` circuit-breaker limit for unattended headless runs.

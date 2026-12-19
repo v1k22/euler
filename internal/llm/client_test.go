@@ -429,15 +429,22 @@ func TestOpenAIResponsesAdapterStreamingToolsAndHistory(t *testing.T) {
 	if gotPath != "/openai/v1/responses" || gotAuth != "Bearer oc-key" || gotSession != "sess-resp-1" {
 		t.Fatalf("unexpected path/headers: path=%q auth=%q sess=%q", gotPath, gotAuth, gotSession)
 	}
-	if gotBody["model"] != "gpt-6-luna" || gotBody["instructions"] != "You are Euler." {
-		t.Fatalf("unexpected model/instructions: %+v", gotBody)
+	if gotBody["model"] != "gpt-6-luna" || gotBody["prompt_cache_key"] != "sess-resp-1" {
+		t.Fatalf("unexpected model/prompt_cache_key: %+v", gotBody)
+	}
+	if _, hasInstructions := gotBody["instructions"]; hasInstructions {
+		t.Fatalf("expected system prompt as leading developer input item (not top-level instructions): %+v", gotBody)
 	}
 	reasoningCfg, _ := gotBody["reasoning"].(map[string]any)
 	if reasoningCfg["effort"] != "high" || reasoningCfg["summary"] != "auto" {
 		t.Fatalf("unexpected reasoning config: %+v", reasoningCfg)
 	}
 	inputItems, _ := gotBody["input"].([]any)
-	if len(inputItems) != 3 || inputItems[1].(map[string]any)["type"] != "function_call" || inputItems[2].(map[string]any)["type"] != "function_call_output" {
+	if len(inputItems) != 4 ||
+		inputItems[0].(map[string]any)["role"] != "developer" ||
+		inputItems[0].(map[string]any)["content"] != "You are Euler." ||
+		inputItems[2].(map[string]any)["type"] != "function_call" ||
+		inputItems[3].(map[string]any)["type"] != "function_call_output" {
 		t.Fatalf("unexpected responses input replay: %+v", inputItems)
 	}
 	if finish != "tool_calls" || msg.ReasoningContent != "Need to inspect dir." || msg.Content != "Checking." {

@@ -79,7 +79,7 @@ func (m *App) renderContextReport(s agent.ContextStats) string {
 	freeStr := settings.FormatTokensCompact(s.FreeTokens)
 
 	usageDetail := fmt.Sprintf("(%s / %s · %s free)", usedStr, totalStr, freeStr)
-	if s.LastPromptTokens > 0 && s.CacheHitTokens > 0 {
+	if s.LastPromptTokens > 0 {
 		hitPct := float64(s.CacheHitTokens) * 100.0 / float64(s.LastPromptTokens)
 		usageDetail += fmt.Sprintf(" · cache hit %.0f%%", hitPct)
 	}

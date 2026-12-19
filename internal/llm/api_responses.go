@@ -25,16 +25,21 @@ type responsesReasoning struct {
 }
 
 type responsesRequest struct {
-	Model        string              `json:"model"`
-	Instructions string              `json:"instructions,omitempty"`
-	Input        []any               `json:"input"`
-	Tools        []responsesTool     `json:"tools,omitempty"`
-	Reasoning    *responsesReasoning `json:"reasoning,omitempty"`
-	Store        *bool               `json:"store,omitempty"`
-	Stream       bool                `json:"stream"`
+	Model          string              `json:"model"`
+	Instructions   string              `json:"instructions,omitempty"`
+	Input          []any               `json:"input"`
+	Tools          []responsesTool     `json:"tools,omitempty"`
+	Reasoning      *responsesReasoning `json:"reasoning,omitempty"`
+	PromptCacheKey string              `json:"prompt_cache_key,omitempty"`
+	Store          *bool               `json:"store,omitempty"`
+	Stream         bool                `json:"stream"`
 }
 
-func buildResponsesInput(messages []Message) (string, []any) {
+// buildResponsesInput converts Euler's canonical message chain into Responses API input items.
+// System messages are placed as a leading "developer" input item rather than top-level
+// `instructions`, because GPT-6.2+ / GPT-6.3 appends top-level `instructions` after `input`,
+// which defeats KV prefix caching across turns (matching Pi's openai-codex-responses adapter).
+func buildResponsesInput(messages []Message) []any {
 	var sysParts []string
 	var items []any
 
@@ -83,7 +88,22 @@ func buildResponsesInput(messages []Message) (string, []any) {
 		}
 	}
 
-	return strings.Join(sysParts, "\n\n"), items
+	if len(sysParts) > 0 {
+		devItem := map[string]any{
+			"role":    "developer",
+			"content": strings.Join(sysParts, "\n\n"),
+		}
+		items = append([]any{devItem}, items...)
+	}
+	return items
+}
+
+func clampPromptCacheKey(sessionID string) string {
+	s := strings.TrimSpace(sessionID)
+	if len(s) > 64 {
+		return s[:64]
+	}
+	return s
 }
 
 func (c *Client) streamOpenAIResponses(
@@ -97,7 +117,7 @@ func (c *Client) streamOpenAIResponses(
 	tools []Tool,
 	cb StreamCallbacks,
 ) (Message, string, error) {
-	instructions, inputItems := buildResponsesInput(messages)
+	inputItems := buildResponsesInput(messages)
 
 	var respTools []responsesTool
 	for _, t := range tools {
@@ -124,14 +144,16 @@ func (c *Client) streamOpenAIResponses(
 		storePtr = &f
 	}
 
+	cacheKey := clampPromptCacheKey(sessionID)
+
 	reqBody := responsesRequest{
-		Model:        wireModel,
-		Instructions: instructions,
-		Input:        inputItems,
-		Tools:        respTools,
-		Reasoning:    reasoningCfg,
-		Store:        storePtr,
-		Stream:       true,
+		Model:          wireModel,
+		Input:          inputItems,
+		Tools:          respTools,
+		Reasoning:      reasoningCfg,
+		PromptCacheKey: cacheKey,
+		Store:          storePtr,
+		Stream:         true,
 	}
 
 	payload, err := json.Marshal(reqBody)
@@ -146,6 +168,9 @@ func (c *Client) streamOpenAIResponses(
 	}
 	if prov.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	}
+	if cacheKey != "" {
+		req.Header.Set("session_id", cacheKey)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -206,7 +231,8 @@ func (c *Client) streamOpenAIResponses(
 					OutputTokens       int `json:"output_tokens"`
 					TotalTokens        int `json:"total_tokens"`
 					InputTokensDetails *struct {
-						CachedTokens int `json:"cached_tokens"`
+						CachedTokens     int `json:"cached_tokens"`
+						CacheWriteTokens int `json:"cache_write_tokens"`
 					} `json:"input_tokens_details"`
 				} `json:"usage"`
 			} `json:"response"`
@@ -309,7 +335,7 @@ func (c *Client) streamOpenAIResponses(
 				}
 			}
 
-		case "response.completed", "response.incomplete":
+		case "response.completed", "response.done", "response.incomplete":
 			if ev.Response != nil {
 				if ev.Response.Status == "incomplete" {
 					finishReason = "length"
@@ -319,18 +345,21 @@ func (c *Client) streamOpenAIResponses(
 				if ev.Response.Usage != nil && cb.OnUsage != nil {
 					u := ev.Response.Usage
 					cached := 0
+					cacheWrite := 0
 					if u.InputTokensDetails != nil {
 						cached = u.InputTokensDetails.CachedTokens
+						cacheWrite = u.InputTokensDetails.CacheWriteTokens
 					}
 					total := u.TotalTokens
 					if total == 0 {
 						total = u.InputTokens + u.OutputTokens
 					}
 					cb.OnUsage(Usage{
-						PromptTokens:         u.InputTokens,
-						CompletionTokens:     u.OutputTokens,
-						TotalTokens:          total,
-						PromptCacheHitTokens: cached,
+						PromptTokens:           u.InputTokens,
+						CompletionTokens:       u.OutputTokens,
+						TotalTokens:            total,
+						PromptCacheHitTokens:   cached,
+						PromptCacheWriteTokens: cacheWrite,
 					})
 				}
 			}
