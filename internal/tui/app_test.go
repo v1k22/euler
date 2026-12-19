@@ -42,9 +42,14 @@ func TestAppTwoHorizontalBarsAndScrollbackCommitFlow(t *testing.T) {
 	if count := strings.Count(view, bar); count != 2 {
 		t.Fatalf("expected 2 horizontal bars of width 80, found %d\nview:\n%s", count, view)
 	}
-	for _, want := range []string{"deepseek-flash", "thinking: high"} {
+	for _, want := range []string{"$0.000", "deepseek/deepseek-flash:high"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expected view to contain %q\nview:\n%s", want, view)
+		}
+	}
+	for _, forbidden := range []string{"/login · /model", "/effort · /settings", "/resume · /q"} {
+		if strings.Contains(view, forbidden) {
+			t.Errorf("expected footer NOT to contain %q\nview:\n%s", forbidden, view)
 		}
 	}
 
@@ -1822,5 +1827,28 @@ func TestInitSkipsModelsFetchWhenCatalogLoaded(t *testing.T) {
 
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("expected 0 /models API calls when cached catalog is loaded, got %d", got)
+	}
+}
+
+func TestFooterRightCornerCostAndProviderModelEffort(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "opencode-go/deepseek-v4.1-flash", "max"), "You are Euler.")
+	ag.SetSessionCostUSD(0.042)
+	app := New(ag, nil, "opencode-go/deepseek-v4.1-flash", "max")
+	ctx := termui.NewTestContext(100, 24)
+	app.OnResize(100, 24, ctx)
+
+	lines := strings.Split(xansi.Strip(app.View()), "\n")
+	footer := lines[len(lines)-1]
+	wantRight := "$0.042  ·  opencode-go/deepseek-v4.1-flash:max "
+	if !strings.HasSuffix(footer, wantRight) {
+		t.Fatalf("expected footer to end with %q\ngot: %q", wantRight, footer)
+	}
+	if !strings.HasPrefix(footer, " ready") {
+		t.Fatalf("expected footer left to start with status, got: %q", footer)
+	}
+	for _, forbidden := range []string{"/login", "/model", "/effort", "/settings", "/resume", "/q"} {
+		if strings.Contains(footer, forbidden) {
+			t.Fatalf("expected footer NOT to contain %q, got: %q", forbidden, footer)
+		}
 	}
 }

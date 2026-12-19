@@ -1215,6 +1215,14 @@ func (m *App) showFooter() bool {
 	return m.mode != modeEffortPicker && m.mode != modeViewPicker
 }
 
+func formatFooterModelDisplay(modelName string) string {
+	prov, slug := llm.SplitModelRef(modelName)
+	if slug == "" {
+		return modelName
+	}
+	return prov + "/" + slug
+}
+
 // View renders only the live bottom area: active streaming block (if any),
 // two horizontal bars framing the prompt/search input, optional bottom panel, and status footer.
 func (m *App) View() string {
@@ -1241,53 +1249,62 @@ func (m *App) View() string {
 		if !m.busy && m.agent != nil && !m.agent.HasAPIKey() {
 			statusPart = "not logged in"
 		}
-		rightHint := "/login · /model · /effort · /settings · /resume · /q "
+		modeHint := ""
 		switch {
 		case m.mode == modeLoginPicker && m.loginStep == loginStepOAuthWait:
 			statusPart = m.spinnerView() + " ChatGPT OAuth"
-			rightHint = "finish in browser or paste callback URL + Enter · Esc cancel "
+			modeHint = "finish in browser or paste callback URL + Enter · Esc cancel"
 		case m.mode == modeLoginPicker && m.loginStep == loginStepAPIKey:
 			statusPart = "enter API key"
-			rightHint = "paste key · Enter save & verify · Esc back "
+			modeHint = "paste key · Enter save & verify · Esc back"
 		case m.mode == modeLoginPicker:
 			statusPart = "login"
-			rightHint = "↑/↓ provider · Enter configure · Esc cancel "
+			modeHint = "↑/↓ provider · Enter configure · Esc cancel"
 		case m.mode == modeModelPicker:
 			statusPart = "select model"
-			rightHint = "type to search · ↑/↓ select · Tab thinking · Enter confirm · Esc cancel "
+			modeHint = "type to search · ↑/↓ select · Tab thinking · Enter confirm · Esc cancel"
 		case m.mode == modeSettingsPicker && m.settingsStep == settingsStepThemes:
 			statusPart = "select theme"
-			rightHint = "↑/↓ select · Enter apply · Esc back "
+			modeHint = "↑/↓ select · Enter apply · Esc back"
 		case m.mode == modeSettingsPicker:
 			statusPart = "settings"
-			rightHint = "↑/↓ option · ←/→ value · Enter open/save · Esc cancel "
+			modeHint = "↑/↓ option · ←/→ value · Enter open/save · Esc cancel"
 		case m.mode == modeSessionPicker:
 			statusPart = "resume session"
-			rightHint = "↑/↓ select · Enter resume · Esc cancel "
+			modeHint = "↑/↓ select · Enter resume · Esc cancel"
 		case m.compacting:
 			statusPart = m.spinnerView() + " compacting..."
-			rightHint = "Esc cancel · /q "
+			modeHint = "Esc cancel"
 		case m.busy:
 			statusPart = m.spinnerView() + " " + m.statusLabel
-			rightHint = "Enter steer · Esc cancel · /q "
+			modeHint = "Enter steer · Esc cancel"
 		case bottom != "":
-			rightHint = "↑/↓ select · Tab complete · Enter run · Esc dismiss "
+			modeHint = "↑/↓ select · Tab complete · Enter run · Esc dismiss"
 		}
 		costUSD := 0.0
 		if m.agent != nil {
 			costUSD = m.agent.SessionCostUSD()
 		}
-		leftFooter := " " +
-			styleFooter.Render(statusPart+"  ·  "+m.modelName+"  ·  thinking: ") +
+
+		leftCompact := " " + styleFooter.Render(statusPart)
+		leftFooter := leftCompact
+		if modeHint != "" {
+			leftFooter = " " + styleFooter.Render(statusPart+"  ·  "+modeHint)
+		}
+
+		rightFooter := styleFooter.Render(llm.FormatCost(costUSD)+"  ·  "+formatFooterModelDisplay(m.modelName)+":") +
 			renderFooterEffortValue(m.thinkingEffort) +
-			styleFooter.Render("  ·  "+llm.FormatCost(costUSD))
-		rightFooter := styleFooter.Render(rightHint)
+			styleFooter.Render(" ")
 
 		gap := m.width - lipgloss.Width(leftFooter) - lipgloss.Width(rightFooter)
+		if gap < 1 && modeHint != "" {
+			leftFooter = leftCompact
+			gap = m.width - lipgloss.Width(leftFooter) - lipgloss.Width(rightFooter)
+		}
 		if gap >= 1 {
 			footer = leftFooter + strings.Repeat(" ", gap) + rightFooter
 		} else {
-			footer = lipgloss.NewStyle().MaxWidth(m.width).Render(leftFooter)
+			footer = lipgloss.NewStyle().MaxWidth(m.width).Render(rightFooter)
 		}
 	}
 
