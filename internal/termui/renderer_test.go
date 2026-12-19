@@ -99,6 +99,21 @@ func TestTrimRightSpacesANSIAndCommittedNoPhantomBlankLines(t *testing.T) {
 		t.Fatalf("TrimRightSpacesANSI(unclosed) = %q", got)
 	}
 
+	// Reverse-video block cursor at end of input line must be preserved in both
+	// TrimRightSpacesANSI and live rendering.
+	cursorLine := " ❯ hello\x1b[7m \x1b[0m"
+	if got := TrimRightSpacesANSI(cursorLine); got != cursorLine {
+		t.Fatalf("TrimRightSpacesANSI stripped reverse-video cursor: got %q, want %q", got, cursorLine)
+	}
+	var liveOut bytes.Buffer
+	liveR := NewRenderer(&liveOut, 40, 20)
+	if err := liveR.CommitAndRender(nil, cursorLine); err != nil {
+		t.Fatalf("live cursor render: %v", err)
+	}
+	if !strings.Contains(liveOut.String(), "\x1b[7m \x1b[0m") {
+		t.Fatalf("expected live renderer to preserve reverse-video cursor, got %q", liveOut.String())
+	}
+
 	// Committed block with lines right-padded past terminal width must NOT wrap
 	// invisible trailing spaces onto phantom blank lines.
 	var out bytes.Buffer

@@ -163,11 +163,13 @@ func (r *Renderer) prepareLiveLines(liveView string) []string {
 	raw := strings.Split(liveView, "\n")
 	lines := make([]string, len(raw))
 	for i, line := range raw {
-		// Strip stray CR and trailing padding spaces, and clamp each live line
-		// to terminal width so auto-wrap never desynchronizes tracked row offsets.
-		clean := TrimRightSpacesANSI(line)
+		// Strip stray CR and clamp each live line to terminal width so auto-wrap
+		// never desynchronizes our tracked row offsets. Do NOT trim trailing spaces
+		// here because interactive widgets (e.g. the reverse-video input cursor
+		// `\x1b[7m \x1b[0m`) rely on styled trailing spaces.
+		clean := strings.TrimRight(line, "\r")
 		if r.width > 0 {
-			clean = TrimRightSpacesANSI(xansi.Truncate(clean, r.width, ""))
+			clean = xansi.Truncate(clean, r.width, "")
 		}
 		lines[i] = clean
 	}
