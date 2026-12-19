@@ -42,7 +42,8 @@ func TestEnsureBuiltinFilesListAndCustomOverride(t *testing.T) {
 	}
 
 	// Built-in theme JSON files should be materialized for easy user editing.
-	for _, name := range []string{"default.json", "batman.json", "iron-man.json"} {
+	for _, bt := range Builtins() {
+		name := bt.Name + ".json"
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatalf("expected %s to exist: %v", name, err)
 		}
@@ -93,8 +94,24 @@ func TestEnsureBuiltinFilesListAndCustomOverride(t *testing.T) {
 	}
 
 	list := List(dir)
-	if len(list) != 4 || list[0].Name != "default" || list[1].Name != "batman" || list[2].Name != "iron-man" || list[3].Name != "gotham-custom" {
-		t.Fatalf("unexpected theme list order: %+v", list)
+	wantOrder := []string{
+		"default", "batman", "iron-man", "spider-man", "hulk", "black-panther",
+		"superman", "captain-america", "wonder-woman", "gotham-custom",
+	}
+	if len(list) != len(wantOrder) {
+		t.Fatalf("got %d themes, want %d: %+v", len(list), len(wantOrder), list)
+	}
+	for i, want := range wantOrder {
+		if list[i].Name != want {
+			t.Fatalf("theme[%d] = %q, want %q", i, list[i].Name, want)
+		}
+	}
+	// Verify light-mode superhero themes declare mode="light".
+	for _, name := range []string{"superman", "captain-america", "wonder-woman"} {
+		lt, err := Load(dir, name)
+		if err != nil || lt.Mode != "light" {
+			t.Fatalf("expected %s to load with mode=light, got mode=%q err=%v", name, lt.Mode, err)
+		}
 	}
 }
 

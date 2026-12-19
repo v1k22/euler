@@ -22,7 +22,7 @@ const (
 	settingImportSkillsKey       = "import-skills"
 	settingThemesKey             = "themes"
 
-	maxVisibleThemes = 8
+	maxVisibleThemes = 9
 )
 
 type settingsStep int
@@ -604,7 +604,8 @@ func (m *App) renderThemeListPicker() string {
 		}
 
 		swatches := renderThemeSwatches(info.Theme)
-		meta := info.Description
+		modeTag := "[" + theme.NormalizeMode(info.Theme.Mode) + "]"
+		meta := modeTag + " " + info.Description
 		if info.Source != "" && info.Source != "built-in" {
 			meta += " · " + filepath.Base(info.Source)
 		}

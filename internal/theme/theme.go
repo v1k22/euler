@@ -13,9 +13,15 @@ import (
 )
 
 const (
-	DefaultName = "default"
-	BatmanName  = "batman"
-	IronManName = "iron-man"
+	DefaultName        = "default"
+	BatmanName         = "batman"
+	IronManName        = "iron-man"
+	SpiderManName      = "spider-man"
+	HulkName           = "hulk"
+	BlackPantherName   = "black-panther"
+	SupermanName       = "superman"
+	CaptainAmericaName = "captain-america"
+	WonderWomanName    = "wonder-woman"
 )
 
 // ColorSpec represents either a single fixed hex/ANSI color string ("#FACC15")
@@ -297,12 +303,204 @@ func IronManTheme() Theme {
 	}
 }
 
+// SpiderManTheme returns a dark palette inspired by Spider-Man's suit:
+// white & gray common text with Spidey crimson and electric web-blue highlights.
+func SpiderManTheme() Theme {
+	return Theme{
+		Name:         SpiderManName,
+		Description:  "Dark suit white & gray with Spidey crimson and electric web-blue highlights",
+		Mode:         "dark",
+		User:         Fixed("#F9FAFB"),
+		Accent:       Fixed("#60A5FA"),
+		BarActive:    Fixed("#9CA3AF"),
+		BarInactive:  Fixed("#6B7280"),
+		Muted:        Fixed("#A1A1AA"),
+		Subtle:       Fixed("#71717A"),
+		Tool:         Fixed("#60A5FA"),
+		Success:      Fixed("#60A5FA"),
+		AnswerHeader: Fixed("#FB7185"),
+		Error:        Fixed("#EF4444"),
+		Answer:       Fixed("#D4D4D8"),
+		EnhancedStar: Fixed("#FB7185"),
+		InlineCode:   Fixed("#38BDF8"),
+		Heading:      Fixed("#FFFFFF"),
+		Wordmark: []ColorSpec{
+			Fixed("#FB7185"),
+			Fixed("#F87171"),
+			Fixed("#F9FAFB"),
+			Fixed("#60A5FA"),
+			Fixed("#3B82F6"),
+		},
+	}
+}
+
+// HulkTheme returns a dark palette inspired by the Hulk:
+// white & gray common text with gamma emerald green and royal purple highlights.
+func HulkTheme() Theme {
+	return Theme{
+		Name:         HulkName,
+		Description:  "Dark white & gray with gamma emerald green and royal purple highlights",
+		Mode:         "dark",
+		User:         Fixed("#F9FAFB"),
+		Accent:       Fixed("#C084FC"),
+		BarActive:    Fixed("#9CA3AF"),
+		BarInactive:  Fixed("#6B7280"),
+		Muted:        Fixed("#A1A1AA"),
+		Subtle:       Fixed("#71717A"),
+		Tool:         Fixed("#4ADE80"),
+		Success:      Fixed("#4ADE80"),
+		AnswerHeader: Fixed("#4ADE80"),
+		Error:        Fixed("#EF4444"),
+		Answer:       Fixed("#D4D4D8"),
+		EnhancedStar: Fixed("#4ADE80"),
+		InlineCode:   Fixed("#86EFAC"),
+		Heading:      Fixed("#FFFFFF"),
+		Wordmark: []ColorSpec{
+			Fixed("#4ADE80"),
+			Fixed("#86EFAC"),
+			Fixed("#F9FAFB"),
+			Fixed("#C084FC"),
+			Fixed("#A855F7"),
+		},
+	}
+}
+
+// BlackPantherTheme returns a dark Wakanda palette:
+// obsidian silver & white common text with vibranium violet highlights.
+func BlackPantherTheme() Theme {
+	return Theme{
+		Name:         BlackPantherName,
+		Description:  "Dark Wakanda silver & white with vibranium violet highlights",
+		Mode:         "dark",
+		User:         Fixed("#F9FAFB"),
+		Accent:       Fixed("#C4B5FD"),
+		BarActive:    Fixed("#9CA3AF"),
+		BarInactive:  Fixed("#6B7280"),
+		Muted:        Fixed("#A1A1AA"),
+		Subtle:       Fixed("#71717A"),
+		Tool:         Fixed("#C4B5FD"),
+		Success:      Fixed("#C4B5FD"),
+		AnswerHeader: Fixed("#A78BFA"),
+		Error:        Fixed("#EF4444"),
+		Answer:       Fixed("#D4D4D8"),
+		EnhancedStar: Fixed("#A78BFA"),
+		InlineCode:   Fixed("#DDD6FE"),
+		Heading:      Fixed("#FFFFFF"),
+		Wordmark: []ColorSpec{
+			Fixed("#C4B5FD"),
+			Fixed("#A78BFA"),
+			Fixed("#E4E4E7"),
+			Fixed("#A1A1AA"),
+			Fixed("#71717A"),
+		},
+	}
+}
+
+// SupermanTheme returns a light-mode Metropolis palette:
+// crisp ink/slate text on light terminals with royal blue, cape crimson, and crest gold.
+func SupermanTheme() Theme {
+	return Theme{
+		Name:         SupermanName,
+		Description:  "Light-mode Metropolis ink with Kryptonian blue, crimson cape, and gold highlights",
+		Mode:         "light",
+		User:         Fixed("#111827"),
+		Accent:       Fixed("#1D4ED8"),
+		BarActive:    Fixed("#4B5563"),
+		BarInactive:  Fixed("#9CA3AF"),
+		Muted:        Fixed("#4B5563"),
+		Subtle:       Fixed("#6B7280"),
+		Tool:         Fixed("#B45309"),
+		Success:      Fixed("#1D4ED8"),
+		AnswerHeader: Fixed("#DC2626"),
+		Error:        Fixed("#B91C1C"),
+		Answer:       Fixed("#1F2937"),
+		EnhancedStar: Fixed("#DC2626"),
+		InlineCode:   Fixed("#1D4ED8"),
+		Heading:      Fixed("#0F172A"),
+		Wordmark: []ColorSpec{
+			Fixed("#1D4ED8"),
+			Fixed("#2563EB"),
+			Fixed("#B45309"),
+			Fixed("#DC2626"),
+			Fixed("#991B1B"),
+		},
+	}
+}
+
+// CaptainAmericaTheme returns a light-mode Vibranium Shield palette:
+// dark slate text on light terminals with patriotic navy and shield crimson highlights.
+func CaptainAmericaTheme() Theme {
+	return Theme{
+		Name:         CaptainAmericaName,
+		Description:  "Light-mode slate with Vibranium Shield navy and crimson highlights",
+		Mode:         "light",
+		User:         Fixed("#0F172A"),
+		Accent:       Fixed("#B91C1C"),
+		BarActive:    Fixed("#475569"),
+		BarInactive:  Fixed("#94A3B8"),
+		Muted:        Fixed("#475569"),
+		Subtle:       Fixed("#64748B"),
+		Tool:         Fixed("#1E3A8A"),
+		Success:      Fixed("#1E3A8A"),
+		AnswerHeader: Fixed("#1E3A8A"),
+		Error:        Fixed("#DC2626"),
+		Answer:       Fixed("#1F2937"),
+		EnhancedStar: Fixed("#1E3A8A"),
+		InlineCode:   Fixed("#1D4ED8"),
+		Heading:      Fixed("#0F172A"),
+		Wordmark: []ColorSpec{
+			Fixed("#1E3A8A"),
+			Fixed("#2563EB"),
+			Fixed("#64748B"),
+			Fixed("#DC2626"),
+			Fixed("#B91C1C"),
+		},
+	}
+}
+
+// WonderWomanTheme returns a light-mode Themyscira palette:
+// crisp dark charcoal text on light terminals with Amazonian gold, crimson, and sapphire.
+func WonderWomanTheme() Theme {
+	return Theme{
+		Name:         WonderWomanName,
+		Description:  "Light-mode charcoal with Amazonian gold, armor crimson, and sapphire highlights",
+		Mode:         "light",
+		User:         Fixed("#111827"),
+		Accent:       Fixed("#B45309"),
+		BarActive:    Fixed("#52525B"),
+		BarInactive:  Fixed("#A1A1AA"),
+		Muted:        Fixed("#52525B"),
+		Subtle:       Fixed("#71717A"),
+		Tool:         Fixed("#B45309"),
+		Success:      Fixed("#B45309"),
+		AnswerHeader: Fixed("#BE123C"),
+		Error:        Fixed("#DC2626"),
+		Answer:       Fixed("#1F2937"),
+		EnhancedStar: Fixed("#BE123C"),
+		InlineCode:   Fixed("#1E40AF"),
+		Heading:      Fixed("#111827"),
+		Wordmark: []ColorSpec{
+			Fixed("#B45309"),
+			Fixed("#D97706"),
+			Fixed("#BE123C"),
+			Fixed("#1E40AF"),
+			Fixed("#1E3A8A"),
+		},
+	}
+}
+
 // Builtins returns all built-in themes in preferred display order.
 func Builtins() []Theme {
 	return []Theme{
 		DefaultTheme(),
 		BatmanTheme(),
 		IronManTheme(),
+		SpiderManTheme(),
+		HulkTheme(),
+		BlackPantherTheme(),
+		SupermanTheme(),
+		CaptainAmericaTheme(),
+		WonderWomanTheme(),
 	}
 }
 

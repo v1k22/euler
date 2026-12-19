@@ -1717,7 +1717,7 @@ func TestSettingsThemesListAndBatmanSwitch(t *testing.T) {
 	}
 
 	listView := xansi.Strip(app.View())
-	for _, want := range []string{"Themes", "default", "batman", "iron-man", "noir-gold"} {
+	for _, want := range []string{"Themes", "default", "batman", "iron-man", "spider-man", "hulk", "black-panther", "superman", "captain-america", "wonder-woman"} {
 		if !strings.Contains(listView, want) {
 			t.Fatalf("expected %q in themes list view:\n%s", want, listView)
 		}
