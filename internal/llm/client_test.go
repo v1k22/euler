@@ -586,7 +586,7 @@ func TestModelCostCalculationTiersAndLiveModelsParsing(t *testing.T) {
 			"output":{"price":0.5,"overrides":[{"when":{"context":{"gt":272000}},"price":0.75}]}
 		}}
 	}]}`)
-	models, err := parseModelsPayload(ProviderOpenCodeGo, DefaultOpenCodeGoBaseURL, raw)
+	models, err := parseModelsPayload(ProviderOpenCodeGo, DefaultOpenCodeGoBaseURL, "", raw)
 	if err != nil || len(models) != 1 || models[0].Cost == nil {
 		t.Fatalf("parseModelsPayload cost failed: models=%+v err=%v", models, err)
 	}

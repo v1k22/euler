@@ -108,6 +108,7 @@ echo "list go files" | ./euler -p -
 | `EULER_AUTH_FILE` | `~/.euler/auth.json` | Override credential store path. |
 | `EULER_CHATGPT_DIR` | `~/.euler/chatgpt` | Override ChatGPT Plus/Pro OAuth profile directory (`0700`/`0600`). |
 | `EULER_MODELS_FILE` | `~/.euler/models.json` | Cached model catalog written by `euler update --models`. |
+| `EULER_PROVIDERS_FILE` | `~/.euler/providers.json` | User-owned custom/local model providers (Pi-compatible schema for vLLM, Ollama, llama.cpp, etc.). |
 | `EULER_SKILLS_DIR` | `~/.euler/skills` | Override primary global skills directory. |
 | `EULER_SESSIONS_DIR` | `~/.euler/sessions` | Session JSON directory. |
 | `EULER_SETTINGS_FILE` | `~/.euler/settings.json` | Persistent settings file (including sticky `default_model` and active `theme`). |

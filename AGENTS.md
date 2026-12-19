@@ -58,7 +58,7 @@ echo "list go files" | ./euler -p -
 | `--prompt <text>` | `-p` | Run in headless mode without a TTY (pass `-` to read prompt from stdin). |
 | `--session <id>` | `-s` | Resume an existing saved session by exact ID or unambiguous prefix (works in both headless and TUI modes). |
 | `--list-models [filter]` | — | Print the model catalog table (`provider`, `model`, `context`, `max-out`, `thinking`, `images`) matching `pi --list-models`. |
-| `update --models` | — | Refresh `~/.euler/models.json` from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT). |
+| `update --models` | — | Refresh `~/.euler/models.json` from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT, and `~/.euler/providers.json`). |
 
 ### Environment Variables
 
@@ -72,6 +72,7 @@ echo "list go files" | ./euler -p -
 | `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
 | `EULER_AUTH_FILE` | No | `~/.euler/auth.json` | Optional path to override the `0600` JSON credential store written by `/login`. |
 | `EULER_MODELS_FILE` | No | `~/.euler/models.json` | Cached model catalog written by `euler update --models` and read by `euler --list-models` & startup. |
+| `EULER_PROVIDERS_FILE` | No | `~/.euler/providers.json` | User-owned custom/local provider definitions (Pi-compatible `providers` JSON schema for vLLM, Ollama, llama.cpp, etc.; never overwritten by `update --models`). |
 | `EULER_CHATGPT_DIR` | No | `~/.euler/chatgpt` | Directory storing private `0700`/`0600` Sign-in-with-ChatGPT OAuth profile & rotated refresh tokens. |
 | `EULER_SESSIONS_DIR` | No | `~/.euler/sessions` | Directory where JSON session files are persisted. |
 | `EULER_SETTINGS_FILE` | No | `~/.euler/settings.json` | JSON file storing persistent `/settings` preferences, sticky `default_model`, and active `theme`. |
@@ -112,6 +113,8 @@ echo "list go files" | ./euler -p -
     ├── llm/
     │   ├── types.go                 # Request/response, tool schema, reasoning/thought signatures, usage/cache, & SSE types
     │   ├── catalog.go               # Local `~/.euler/models.json` catalog store & Pi-compatible `--list-models` table formatter
+    │   ├── custom_providers.go      # User-owned `~/.euler/providers.json` loader (Pi-compatible schema for vLLM/Ollama/local models)
+    │   ├── custom_providers_test.go # Unit tests for custom providers, wire options, auth-less streaming, & catalog merge
     │   ├── cost.go                  # Per-model USD pricing parser (live /models + fallbacks), tiered cost calculator, & `$0.000` formatter
     │   ├── provider.go              # Multi-provider registry (`deepseek`, `opencode-go`, `chatgpt`), dynamic OAuth hooks, & routing
     │   ├── client.go                # Multi-provider client, dynamic `GET /models` route cache, & protocol dispatcher
@@ -224,7 +227,7 @@ A single Euler session is an append-only **chain**:
   - Summarizes older messages using `prompt/compact.md` (merging `<previous-summary>` iteratively when present), preserves ~20K recent tokens starting on a clean `user` boundary, persists the compacted chain, and renders a single line in the TUI: `-------- compacted -------` (and on `stderr` in headless mode).
 
 ### Multi-Provider & Multi-Protocol Integration
-- Supports **DeepSeek** direct (`deepseek-flash`, `deepseek-v4-pro`), **OpenCode Go** (all 30 `opencode-go/<model>` chat models), and **ChatGPT Plus / Pro OAuth** (`chatgpt/<slug>` via OpenAI's official Sign in with ChatGPT OAuth 2.0 + OIDC Dynamic Client Registration) across 4 isolated wire-protocol SSE adapters in `internal/llm`:
+- Supports **DeepSeek** direct (`deepseek-flash`, `deepseek-v4-pro`), **OpenCode Go** (all 30 `opencode-go/<model>` chat models), **ChatGPT Plus / Pro OAuth** (`chatgpt/<slug>` via OpenAI's official Sign in with ChatGPT OAuth 2.0 + OIDC Dynamic Client Registration), and **user-defined custom/local providers** (`~/.euler/providers.json`, Pi-compatible `providers` JSON schema for vLLM, Ollama, llama.cpp, LM Studio, etc.) across 4 isolated wire-protocol SSE adapters in `internal/llm`:
   - **OpenAI Chat Completions (`api_chat_completions.go`):** DeepSeek direct + 18 OpenCode Go models (`deepseek-v4.1-flash`, `deepseek-v4-pro`, `glm-5.4`, `kimi-k3.1-pro`, `minimax-m4`, etc.).
   - **Anthropic Messages (`api_anthropic.go`):** 6 OpenCode Go models (`claude-haiku-5-5`, `qwen4-max`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `minimax-m3`).
   - **OpenAI Responses (`api_responses.go`):** ChatGPT Plus/Pro OAuth (`chatgpt/*` with `store: false` and auto-refreshing Bearer tokens) + 5 OpenCode Go models (`gpt-6-luna`, `gpt-5.6-luna`, `grok-4.7`, `muse-ember-1.1`, `subq-savant-1.4-free`).
@@ -236,7 +239,7 @@ A single Euler session is an append-only **chain**:
 - If a turn errors or is cancelled mid-flight (`Esc`), the session chain rolls back to the last safe checkpoint (`safeLen` with no orphaned `tool_calls`) so subsequent prompts never hit orphaned `tool_calls` errors.
 
 ### Session Persistence
-- All Euler state lives under `~/.euler/` (`auth.json`, `chatgpt/`, `models.json`, `settings.json`, `sessions/`, `skills/`, `themes/`).
+- All Euler state lives under `~/.euler/` (`auth.json`, `chatgpt/`, `models.json`, `providers.json`, `settings.json`, `sessions/`, `skills/`, `themes/`).
 - Sessions are persisted automatically after each completed turn (in both interactive TUI and headless `-p` mode) as atomic JSON files (`<YYYYMMDD-HHMMSS>-<8-hex>.json`, `0600`) under `~/.euler/sessions` (overridable via `EULER_SESSIONS_DIR`).
 - Empty sessions (no prompts sent) are not written to disk.
 - Each session file stores both the complete LLM `messages` history (preserving `reasoning_content`, `reasoning_signature`, `tool_calls`, and `thought_signature`) and the TUI `blocks` transcript plus metadata (`id`, `title`, timestamps, `model`, `thinking_effort`, `turn_count`, `work_dir`).

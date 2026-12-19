@@ -192,7 +192,9 @@ func (c *Client) streamAnthropicMessages(
 	if err != nil {
 		return Message{}, "", fmt.Errorf("create http request: %w", err)
 	}
-	req.Header.Set("x-api-key", prov.APIKey)
+	if prov.APIKey != "" {
+		req.Header.Set("x-api-key", prov.APIKey)
+	}
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")

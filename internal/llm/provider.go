@@ -31,6 +31,7 @@ type ProviderConfig struct {
 	APIKey         string
 	DefaultAPI     string // optional default wire protocol (e.g. APIOpenAIResponses)
 	DisableStore   bool   // sends store=false on Responses API requests (required by ChatGPT OAuth)
+	AllowNoAuth    bool   // permits requests without an API key (e.g., local vLLM / Ollama / llama.cpp)
 	ExtraHeaders   map[string]string
 	RequireSession bool                                           // sends x-opencode-session header for routing & KV affinity
 	HasAuth        func() bool                                    // optional non-network readiness check for dynamic OAuth providers
@@ -39,7 +40,7 @@ type ProviderConfig struct {
 }
 
 func (p ProviderConfig) isAuthenticated() bool {
-	if p.APIKey != "" {
+	if p.APIKey != "" || p.AllowNoAuth {
 		return true
 	}
 	if p.HasAuth != nil {

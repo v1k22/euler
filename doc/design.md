@@ -381,3 +381,18 @@ This document records numbered architectural and technical design decisions for 
   - Seed `Client` routes/pricing and TUI initial `/model` entries from `~/.euler/models.json` on startup, and skip live `/models` network calls on startup whenever `~/.euler/models.json` is already populated (only fetching live on first-ever launch, after `/login`, or when the user explicitly runs `euler update --models`).
 - **Rationale:** Zero stale hardcoded model lists when providers add new models, instant offline `--list-models` & frame-0 TUI `/model` population, exact parity with `pi --list-models`, and unified storage under `~/.euler/`.
 - **Revisit If:** We later add automatic catalog TTL staleness notices.
+
+---
+
+## Decision 024: User-Defined Custom & Local Model Providers (`~/.euler/providers.json`, Pi-Compatible Schema)
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** Users run local/LAN inference servers (vLLM, Ollama, llama.cpp, LM Studio) alongside cloud providers and already maintain Pi-style provider JSON definitions (e.g., `~/.pi/agent/models.json` with `baseUrl`, `api`, `apiKey`, `compat`, `models`, `thinkingLevelMap`, `samplingParamsByThinkingLevel`, `contextWindow`, `maxTokens`, `cost`). Because `~/.euler/models.json` is an auto-refreshed cache overwritten by `euler update --models`, user-defined custom providers need a clean, separate, never-overwritten config file.
+- **Decision:**
+  - Add `internal/llm/custom_providers.go` loading `~/.euler/providers.json` (`EULER_PROVIDERS_FILE` override) using Pi's `providers` JSON schema so configs can be copied verbatim.
+  - Support all 4 existing Euler wire protocols via friendly aliases (`openai-completions`/`chat-completions`, `openai-responses`/`responses`, `anthropic-messages`/`messages`, `google-generative-ai`/`generate-content`), optional `$ENV_VAR`/`${ENV_VAR}` expansion in `apiKey`, and auth-less local endpoints (`ProviderConfig.AllowNoAuth`, omitting empty auth headers).
+  - Support both **inline `models`** (immediately available in `/model`, `--list-models`, `--model`, and `-p` with per-model `contextWindow`, `maxTokens`, `reasoning`, `cost`, `compat.supportsReasoningEffort`, `thinkingLevelMap`, and `samplingParamsByThinkingLevel` top-level JSON merges like vLLM's `chat_template_kwargs`) and **omitted `models`** (auto-discovered via `GET <baseUrl>/models` on `euler update --models`).
+  - Reconcile `~/.euler/providers.json` over `~/.euler/models.json` at startup via `MergeCustomModels` so edits/additions/removals in `providers.json` take effect immediately on next launch without overwriting `providers.json`, and also skip redundant `/models` fetches when opening `/model` once the catalog is cached.
+- **Rationale:** Clean separation between user config (`providers.json`) and provider cache (`models.json`), zero-friction Pi schema compatibility, full support for local vLLM/Ollama quirks (auth-less endpoints, `chat_template_kwargs`, non-reasoning models), and seamless operation across TUI, `--list-models`, `update --models`, and headless `-p`.
+- **Revisit If:** We later add an interactive `/providers` editor inside the TUI.

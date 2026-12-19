@@ -204,7 +204,9 @@ func (c *Client) streamGoogleGemini(
 	if err != nil {
 		return Message{}, "", fmt.Errorf("create http request: %w", err)
 	}
-	req.Header.Set("x-goog-api-key", prov.APIKey)
+	if prov.APIKey != "" {
+		req.Header.Set("x-goog-api-key", prov.APIKey)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	applyProviderHeaders(req, prov, sessionID)

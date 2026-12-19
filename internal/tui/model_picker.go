@@ -56,7 +56,9 @@ func (m *App) handleModelCommand(cmdText string, ctx *termui.Context) {
 		}
 	}
 	m.adjustModelScroll(len(m.models))
-	m.fetchModelsAsync(ctx)
+	if !m.catalogLoaded {
+		m.fetchModelsAsync(ctx)
+	}
 }
 
 func (m *App) filteredModels() []llm.ModelInfo {

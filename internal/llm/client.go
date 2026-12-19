@@ -23,6 +23,7 @@ type Client struct {
 	providerOrder   []string
 	modelRoutes     map[string]ModelRoute
 	modelCosts      map[string]*ModelCost
+	modelWireOpts   map[string]ModelWireOptions
 	model           string
 	thinkingEffort  string
 	sessionID       string
@@ -56,6 +57,7 @@ func NewClient(baseURL, apiKey, model, thinkingEffort string) *Client {
 		providers:       make(map[string]*ProviderConfig),
 		modelRoutes:     make(map[string]ModelRoute),
 		modelCosts:      make(map[string]*ModelCost),
+		modelWireOpts:   make(map[string]ModelWireOptions),
 		model:           NormalizeModelID(model),
 		thinkingEffort:  NormalizeEffort(thinkingEffort),
 		sessionID:       newEphemeralSessionID(),
@@ -88,6 +90,7 @@ func (c *Client) RegisterProvider(cfg ProviderConfig) {
 		APIKey:         strings.TrimSpace(cfg.APIKey),
 		DefaultAPI:     strings.TrimSpace(cfg.DefaultAPI),
 		DisableStore:   cfg.DisableStore,
+		AllowNoAuth:    cfg.AllowNoAuth,
 		RequireSession: cfg.RequireSession,
 		HasAuth:        cfg.HasAuth,
 		TokenSource:    cfg.TokenSource,
@@ -192,6 +195,33 @@ func (c *Client) ProviderAPIKey(providerID string) string {
 		return p.APIKey
 	}
 	return ""
+}
+
+// HasProvider reports whether a provider with providerID is currently registered.
+func (c *Client) HasProvider(providerID string) bool {
+	id := strings.ToLower(strings.TrimSpace(providerID))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.providers[id]
+	return ok
+}
+
+// SetModelWireOptions stores per-model wire request customizations (e.g. from ~/.euler/providers.json).
+func (c *Client) SetModelWireOptions(modelRef string, opts ModelWireOptions) {
+	norm := NormalizeModelID(modelRef)
+	if norm == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.modelWireOpts[norm] = opts
+}
+
+func (c *Client) lookupModelWireOptions(modelRef string) ModelWireOptions {
+	norm := NormalizeModelID(modelRef)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.modelWireOpts[norm]
 }
 
 // HasProviderAPIKey reports whether providerID has valid credentials configured.
@@ -433,7 +463,9 @@ func (c *Client) ListProviderModels(ctx context.Context, providerID string) ([]M
 	if err != nil {
 		return nil, fmt.Errorf("create models request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+bearer)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	for k, v := range prov.ExtraHeaders {
 		req.Header.Set(k, v)
 	}
@@ -454,7 +486,7 @@ func (c *Client) ListProviderModels(ctx context.Context, providerID string) ([]M
 		return nil, fmt.Errorf("read models response (%s): %w", prov.ID, err)
 	}
 
-	models, err := parseModelsPayload(prov.ID, prov.BaseURL, data)
+	models, err := parseModelsPayload(prov.ID, prov.BaseURL, prov.DefaultAPI, data)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +494,7 @@ func (c *Client) ListProviderModels(ctx context.Context, providerID string) ([]M
 	return models, nil
 }
 
-func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]ModelInfo, error) {
+func parseModelsPayload(providerID, defaultBaseURL, defaultAPI string, data []byte) ([]ModelInfo, error) {
 	var raw struct {
 		Data []struct {
 			ID              string          `json:"id"`
@@ -514,6 +546,9 @@ func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]Model
 		}
 
 		chosenAPI := APIChatCompletions
+		if strings.TrimSpace(defaultAPI) != "" {
+			chosenAPI = strings.TrimSpace(defaultAPI)
+		}
 		chosenBase := defaultBaseURL
 		if len(entry.API) > 0 {
 			matched := false
@@ -654,11 +689,12 @@ func (c *Client) StreamChatWithOptions(
 		}
 		prov.APIKey = tok
 	}
-	if prov.APIKey == "" {
+	if prov.APIKey == "" && !prov.AllowNoAuth {
 		return Message{}, "", fmt.Errorf("no %s credentials configured — run /login %s", providerDisplayName(prov), prov.ID)
 	}
 
 	route := c.resolveModelRoute(modelRef, prov, wireModel)
+	wireOpts := c.lookupModelWireOptions(modelRef)
 	switch route.API {
 	case APIAnthropicMessages:
 		return c.streamAnthropicMessages(ctx, prov, route.BaseURL, sessionID, wireModel, effort, messages, tools, cb)
@@ -667,6 +703,6 @@ func (c *Client) StreamChatWithOptions(
 	case APIGoogleGemini:
 		return c.streamGoogleGemini(ctx, prov, route.BaseURL, sessionID, wireModel, effort, messages, tools, cb)
 	default:
-		return c.streamChatCompletions(ctx, prov, route.BaseURL, sessionID, wireModel, effort, messages, tools, cb)
+		return c.streamChatCompletions(ctx, prov, route.BaseURL, sessionID, wireModel, effort, wireOpts, messages, tools, cb)
 	}
 }

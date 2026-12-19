@@ -49,7 +49,7 @@ func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
 		ufs.Usage = func() {
 			fmt.Fprintln(stderr, "Usage: euler update --models")
 			fmt.Fprintln(stderr, "")
-			fmt.Fprintln(stderr, "Refreshes ~/.euler/models.json from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT).")
+			fmt.Fprintln(stderr, "Refreshes ~/.euler/models.json from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT, and ~/.euler/providers.json).")
 			fmt.Fprintln(stderr, "")
 			fmt.Fprintln(stderr, "Flags:")
 			ufs.PrintDefaults()
@@ -273,11 +273,31 @@ func main() {
 			},
 		})
 	}
+	providersPath, _ := llm.DefaultProvidersPath()
+	var customReg llm.CustomProvidersRegistration
+	if customCfg, provErr := llm.LoadCustomProviders(providersPath); provErr != nil {
+		fmt.Fprintf(os.Stderr, "euler: providers config warning: %v\n", provErr)
+	} else {
+		customReg = client.RegisterCustomProviders(customCfg)
+	}
+
+	// If no explicit model was selected and the default provider isn't authenticated,
+	// fall back cleanly to the first custom local model if configured.
+	if modelOverride == "" && !cfg.ModelFromEnv && strings.TrimSpace(userSettings.DefaultModel) == "" && !client.HasAPIKey() && len(customReg.ExplicitModels) > 0 {
+		activeModel = customReg.ExplicitModels[0].ID
+		client.SetModel(activeModel)
+	}
+
 	catalogPath, _ := llm.DefaultCatalogPath()
 	var cachedModels []llm.ModelInfo
+	hasCachedCatalog := false
 	if cat, catErr := llm.LoadCatalog(catalogPath); catErr == nil && len(cat.Models) > 0 {
 		cachedModels = cat.Models
-		client.LoadCatalogModels(cachedModels)
+		hasCachedCatalog = true
+	}
+	initialModels := llm.MergeCustomModels(cachedModels, customReg, client.HasProvider)
+	if len(initialModels) > 0 {
+		client.LoadCatalogModels(initialModels)
 	}
 
 	if opts.updateModels {
@@ -308,15 +328,15 @@ func main() {
 	}
 
 	if opts.listModels {
-		models := cachedModels
-		if len(models) == 0 {
+		models := initialModels
+		if !hasCachedCatalog {
 			reqCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			live, _, err := client.ListModelsDetailed(reqCtx)
 			if err == nil && len(live) > 0 {
 				models = live
 				_ = llm.SaveCatalog(catalogPath, live)
-			} else {
+			} else if len(models) == 0 {
 				models = llm.DefaultModels()
 				if client.HasProviderAPIKey(llm.ProviderOpenCodeGo) {
 					models = append(models, llm.DefaultOpenCodeGoModels()...)
@@ -328,6 +348,12 @@ func main() {
 	}
 
 	ag := agent.New(client, systemPrompt)
+	for _, info := range initialModels {
+		if info.ID == activeModel && info.ContextWindow > 0 {
+			ag.SetContextWindow(info.ContextWindow)
+			break
+		}
+	}
 	ag.SetCompactPrompt(cfg.CompactPrompt)
 	ag.SetEnhancedPrompt(cfg.EnhancedPrompt)
 	ag.SetAutoCompact(userSettings.AutoCompact, userSettings.AutoCompactTokens)
@@ -384,8 +410,11 @@ func main() {
 	app.SetSettingsStore(settingsStore, userSettings)
 	app.SetAuthStore(authStore)
 	app.SetCatalogPath(catalogPath)
-	if len(cachedModels) > 0 {
-		app.SetInitialModels(cachedModels)
+	if len(initialModels) > 0 {
+		app.SetInitialModels(initialModels)
+		if !hasCachedCatalog {
+			app.SetCatalogLoaded(false)
+		}
 	}
 	if chatgptProfile != nil {
 		app.SetChatGPTProfile(chatgptProfile)

@@ -293,6 +293,11 @@ func (m *App) SetInitialModels(models []llm.ModelInfo) {
 	m.syncModelContextWindow()
 }
 
+// SetCatalogLoaded explicitly marks whether ~/.euler/models.json was already populated.
+func (m *App) SetCatalogLoaded(loaded bool) {
+	m.catalogLoaded = loaded
+}
+
 func (m *App) saveCatalogAsync(models []llm.ModelInfo) {
 	if m.catalogPath == "" || len(models) == 0 {
 		return

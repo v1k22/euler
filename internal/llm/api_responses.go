@@ -144,7 +144,9 @@ func (c *Client) streamOpenAIResponses(
 	if err != nil {
 		return Message{}, "", fmt.Errorf("create http request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	if prov.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	applyProviderHeaders(req, prov, sessionID)

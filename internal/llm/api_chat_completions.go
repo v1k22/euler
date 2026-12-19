@@ -44,22 +44,39 @@ func (c *Client) streamChatCompletions(
 	sessionID string,
 	wireModel string,
 	effort string,
+	wireOpts ModelWireOptions,
 	messages []Message,
 	tools []Tool,
 	cb StreamCallbacks,
 ) (Message, string, error) {
 	// Send DeepSeek's explicit `thinking` object for DeepSeek models (direct or via OpenCode Go);
-	// other OpenAI-compatible reasoning models use standard `reasoning_effort`.
+	// other OpenAI-compatible reasoning models use standard `reasoning_effort` (unless disabled by compat).
 	isDeepSeekModel := prov.ID == ProviderDeepSeek || strings.HasPrefix(strings.ToLower(wireModel), "deepseek")
 	var thinkingCfg *ThinkingConfig
-	apiEffort := effort
-	if effort == "off" || effort == "none" {
+	normEffort := NormalizeEffort(effort)
+	apiEffort := normEffort
+	if normEffort == "off" {
 		if isDeepSeekModel {
 			thinkingCfg = &ThinkingConfig{Type: "disabled"}
 		}
 		apiEffort = "none"
 	} else if isDeepSeekModel {
 		thinkingCfg = &ThinkingConfig{Type: "enabled"}
+	}
+
+	if mapped, ok := wireOpts.ThinkingLevelMap[normEffort]; ok && mapped != "" {
+		apiEffort = mapped
+	}
+	if wireOpts.SupportsReasoningEffort != nil && !*wireOpts.SupportsReasoningEffort {
+		apiEffort = ""
+	}
+	// If custom samplingParamsByThinkingLevel defines an explicit override for "off"
+	// (e.g. chat_template_kwargs.enable_thinking=false on vLLM) and no explicit "off"
+	// entry exists in thinkingLevelMap, omit reasoning_effort="none" so vLLM doesn't reject it.
+	if normEffort == "off" && len(wireOpts.ExtraBodyByEffort["off"]) > 0 {
+		if _, explicitOff := wireOpts.ThinkingLevelMap["off"]; !explicitOff {
+			apiEffort = ""
+		}
 	}
 
 	wireMsgs := make([]chatWireMessage, len(messages))
@@ -94,7 +111,7 @@ func (c *Client) streamChatCompletions(
 		StreamOptions:   &StreamOptions{IncludeUsage: true},
 	}
 
-	payload, err := json.Marshal(reqBody)
+	payload, err := marshalChatWireRequest(reqBody, wireOpts.ExtraBodyByEffort[normEffort])
 	if err != nil {
 		return Message{}, "", fmt.Errorf("marshal chat request: %w", err)
 	}
@@ -104,7 +121,9 @@ func (c *Client) streamChatCompletions(
 	if err != nil {
 		return Message{}, "", fmt.Errorf("create http request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	if prov.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	applyProviderHeaders(req, prov, sessionID)
@@ -218,4 +237,21 @@ func (c *Client) streamChatCompletions(
 	}
 
 	return msg, finishReason, nil
+}
+
+// marshalChatWireRequest marshals reqBody, merging optional extra top-level JSON
+// fields (e.g. vLLM chat_template_kwargs from samplingParamsByThinkingLevel) when present.
+func marshalChatWireRequest(reqBody chatWireRequest, extra map[string]any) ([]byte, error) {
+	base, err := json.Marshal(reqBody)
+	if err != nil || len(extra) == 0 {
+		return base, err
+	}
+	var merged map[string]any
+	if err := json.Unmarshal(base, &merged); err != nil {
+		return nil, err
+	}
+	for k, v := range extra {
+		merged[k] = v
+	}
+	return json.Marshal(merged)
 }
