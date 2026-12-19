@@ -1214,9 +1214,14 @@ func (m *App) View() string {
 		case bottom != "":
 			rightHint = "↑/↓ select · Tab complete · Enter run · Esc dismiss "
 		}
+		costUSD := 0.0
+		if m.agent != nil {
+			costUSD = m.agent.SessionCostUSD()
+		}
 		leftFooter := " " +
 			styleFooter.Render(statusPart+"  ·  "+m.modelName+"  ·  thinking: ") +
-			renderFooterEffortValue(m.thinkingEffort)
+			renderFooterEffortValue(m.thinkingEffort) +
+			styleFooter.Render("  ·  "+llm.FormatCost(costUSD))
 		rightFooter := styleFooter.Render(rightHint)
 
 		gap := m.width - lipgloss.Width(leftFooter) - lipgloss.Width(rightFooter)

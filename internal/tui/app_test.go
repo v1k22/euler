@@ -1741,3 +1741,47 @@ func TestSettingsThemesListAndBatmanSwitch(t *testing.T) {
 		t.Fatalf("expected batman yellow highlight #FACC15, got %+v", app.activeTheme.Accent)
 	}
 }
+
+func TestFooterDisplaysAndPersistsSessionCost(t *testing.T) {
+	dir := t.TempDir()
+	sessStore, err := session.NewStore(filepath.Join(dir, "sessions"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, sessStore, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(120, 24)
+	app.OnResize(120, 24, ctx)
+
+	// Fresh session shows $0.000 in footer.
+	if view := xansi.Strip(app.View()); !strings.Contains(view, "$0.000") {
+		t.Fatalf("expected $0.000 in fresh footer:\n%s", view)
+	}
+
+	// Simulate accumulated session cost + turn history, save, and verify footer updates.
+	ag.SetHistory([]llm.Message{
+		{Role: "system", Content: "You are Euler."},
+		{Role: "user", Content: "hello"},
+		{Role: "assistant", Content: "world"},
+	})
+	ag.SetSessionCostUSD(0.042)
+	app.saveCurrentSession(ctx)
+	if view := xansi.Strip(app.View()); !strings.Contains(view, "$0.042") {
+		t.Fatalf("expected $0.042 in footer:\n%s", view)
+	}
+
+	// /new resets session cost to $0.000.
+	savedID := app.sessionID
+	app.input.SetValue("/new")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if view := xansi.Strip(app.View()); !strings.Contains(view, "$0.000") {
+		t.Fatalf("expected $0.000 after /new:\n%s", view)
+	}
+
+	// /resume restores the saved session's $0.042 cost.
+	app.input.SetValue("/resume " + savedID)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if view := xansi.Strip(app.View()); !strings.Contains(view, "$0.042") {
+		t.Fatalf("expected $0.042 restored after /resume:\n%s", view)
+	}
+}

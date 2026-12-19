@@ -334,3 +334,19 @@ This document records numbered architectural and technical design decisions for 
   - Add a `themes` entry to `/settings` (`internal/tui/settings_picker.go`) that opens a borderless bottom themes list sub-panel (`settingsStepThemes`) with live color swatches (`■ ■ ■ ■`), reloads the chosen JSON fresh from disk, updates all Lipgloss + input + Glamour styles, invalidates cached rendered Markdown blocks, and immediately re-renders the current session transcript in place via `rerenderTranscript(ctx)`.
 - **Rationale:** Clean separation of theme schema/discovery (`internal/theme`) from TUI style application (`internal/tui/styles.go`, `markdown.go`), zero changes to the default light/dark experience unless switched, instant edit-and-reload workflow via `~/.euler/themes/*.json`, and seamless integration inside `/settings`.
 - **Revisit If:** We later add automatic filesystem watching (`fsnotify`) for live hot-reload while editing a theme JSON file.
+
+---
+
+## Decision 021: Cumulative Session `$` Cost Tracking & Footer Display (Pi-Compatible Formula)
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** Users want real-time visibility into session spend in USD right in Euler's bottom footer (similar to Pi's `$0.012` footer readout), accurately accounting for prompt caching (cache reads + Anthropic cache writes), long-context pricing tiers, and multi-provider models (DeepSeek direct + all 30 OpenCode Go models).
+- **Decision:**
+  - Add `internal/llm/cost.go` implementing Pi's exact `CalculateCost` formula (`uncachedInput*input + cacheRead*cacheRead + cacheWrite*cacheWrite + output*output` per 1M tokens, honoring context-size tier overrides) and `FormatCost` (`$%.3f`).
+  - Parse live per-model `cost.text.{input,output,cache,overrides}` directly from OpenCode Go's `GET /models` response and cache in `Client.modelCosts`, with a complete built-in fallback pricing table (`DefaultModelCost`) for DeepSeek direct and all 30 OpenCode Go models so headless `-p` and pre-`/models` runs are immediately accurate.
+  - Capture Anthropic `cache_creation_input_tokens` into `Usage.PromptCacheWriteTokens` in `api_anthropic.go`.
+  - Track cumulative `sessionCostUSD` (mutex-protected) in `agent.Agent` across every LLM call in the session (main turn loop, auto-compaction, and background Enhanced summaries), never resetting on compaction, resetting on `/new`, and persisting `cost_usd` in session JSON across TUI `/resume` and headless `-s`.
+  - Display `· $0.000` in Euler's bottom footer (`internal/tui/app.go`) and in `/context` (`internal/tui/context_ui.go`).
+- **Rationale:** Exact token-accurate cost accounting matching Pi across all 4 protocols and both providers, thread-safe across background Enhanced summary calls, persisted losslessly per session, and cleanly visible in the footer without visual clutter.
+- **Revisit If:** We later add token counters (`↑in ↓out`) or context percentage inline in the footer alongside `$ cost`.

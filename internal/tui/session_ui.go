@@ -216,6 +216,7 @@ func (m *App) saveCurrentSession(ctx *termui.Context) {
 		Model:          m.modelName,
 		ThinkingEffort: m.thinkingEffort,
 		TurnCount:      turns,
+		CostUSD:        m.agent.SessionCostUSD(),
 		Messages:       history,
 		Blocks:         blocksToSession(m.blocks),
 	}
@@ -401,6 +402,7 @@ func (m *App) applyResumedSession(sess session.Session, ctx *termui.Context) {
 
 	m.agent.SetSessionID(sess.ID)
 	m.agent.SetHistory(sess.Messages)
+	m.agent.SetSessionCostUSD(sess.CostUSD)
 	if sess.Model != "" {
 		m.modelName = sess.Model
 		m.agent.SetModel(sess.Model)

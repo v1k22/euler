@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"euler/internal/agent"
+	"euler/internal/llm"
 	"euler/internal/settings"
 	"euler/internal/termui"
 )
@@ -82,6 +83,7 @@ func (m *App) renderContextReport(s agent.ContextStats) string {
 		hitPct := float64(s.CacheHitTokens) * 100.0 / float64(s.LastPromptTokens)
 		usageDetail += fmt.Sprintf(" · cache hit %.0f%%", hitPct)
 	}
+	usageDetail += " · " + llm.FormatCost(s.SessionCostUSD)
 
 	header := stylePickerTitle.Render("Context") + styleHeaderMeta.Render(" · "+s.Model)
 	meterLine := bar + "  " + pctStyle.Render(fmt.Sprintf("%.1f%%", s.Percent)) + "  " + styleAnswerBody.Render(usageDetail)

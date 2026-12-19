@@ -63,6 +63,7 @@ type ContextStats struct {
 	AutoCompactEnabled bool
 	AutoCompactTokens  int
 	HardLimitTokens    int
+	SessionCostUSD     float64
 }
 
 // SetCompactPrompt sets the summarization instructions (typically loaded from prompt/compact.md).
@@ -171,6 +172,7 @@ func (a *Agent) ContextStats() ContextStats {
 		AutoCompactEnabled: a.autoCompactEnabled,
 		AutoCompactTokens:  a.autoCompactTokens,
 		HardLimitTokens:    a.HardAutoCompactLimit(),
+		SessionCostUSD:     a.SessionCostUSD(),
 	}
 
 	skipNextAck := false
@@ -282,7 +284,11 @@ func (a *Agent) Compact(ctx context.Context) (CompactionResult, error) {
 		{Role: "user", Content: userPrompt.String()},
 	}
 
-	msg, finishReason, err := a.client.StreamChat(ctx, reqMsgs, nil, llm.StreamCallbacks{})
+	msg, finishReason, err := a.client.StreamChat(ctx, reqMsgs, nil, llm.StreamCallbacks{
+		OnUsage: func(u llm.Usage) {
+			a.recordUsageCost(a.Model(), u)
+		},
+	})
 	if err != nil {
 		return CompactionResult{}, fmt.Errorf("compaction llm call: %w", err)
 	}

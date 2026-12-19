@@ -284,6 +284,7 @@ func (c *Client) streamAnthropicMessages(
 				u := ev.Message.Usage
 				usage.PromptTokens = u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
 				usage.PromptCacheHitTokens = u.CacheReadInputTokens
+				usage.PromptCacheWriteTokens = u.CacheCreationInputTokens
 				usage.CompletionTokens = u.OutputTokens
 				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 				hasUsage = true

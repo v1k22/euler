@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"euler/internal/bgjob"
@@ -75,6 +76,8 @@ type Agent struct {
 	lastPromptTokens   int
 	lastCacheHitTokens int
 	hasExactUsage      bool
+	costMu             sync.Mutex
+	sessionCostUSD     float64
 	history            []llm.Message
 }
 
@@ -109,10 +112,41 @@ func (a *Agent) History() []llm.Message {
 	return out
 }
 
-// Reset clears the session chain back to the system prompt and resets tracked token usage,
+// Reset clears the session chain back to the system prompt and resets tracked token usage and cost,
 // preserving model, thinking effort, prompts, compaction policy, and background manager.
 func (a *Agent) Reset() {
 	a.SetHistory(nil)
+	a.SetSessionCostUSD(0)
+}
+
+// SessionCostUSD returns the cumulative USD cost recorded across all LLM calls in this session.
+func (a *Agent) SessionCostUSD() float64 {
+	a.costMu.Lock()
+	defer a.costMu.Unlock()
+	return a.sessionCostUSD
+}
+
+// SetSessionCostUSD sets the cumulative session USD cost (used when resuming or resetting a session).
+func (a *Agent) SetSessionCostUSD(usd float64) {
+	if usd < 0 {
+		usd = 0
+	}
+	a.costMu.Lock()
+	a.sessionCostUSD = usd
+	a.costMu.Unlock()
+}
+
+func (a *Agent) recordUsageCost(modelRef string, u llm.Usage) {
+	if a.client == nil {
+		return
+	}
+	callCost := a.client.CalculateUsageCost(modelRef, u)
+	if callCost <= 0 {
+		return
+	}
+	a.costMu.Lock()
+	a.sessionCostUSD += callCost
+	a.costMu.Unlock()
 }
 
 // SetSystemPrompt updates the agent's system prompt for new sessions (and immediately
@@ -329,6 +363,7 @@ func (a *Agent) RunTurnWithOptions(ctx context.Context, userPrompt string, event
 					a.lastPromptTokens = u.PromptTokens
 					a.lastCacheHitTokens = u.EffectiveCacheHitTokens()
 				}
+				a.recordUsageCost(a.Model(), u)
 			},
 		})
 		if err != nil {

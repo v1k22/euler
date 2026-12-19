@@ -42,6 +42,7 @@ type Session struct {
 	Model          string        `json:"model"`
 	ThinkingEffort string        `json:"thinking_effort"`
 	TurnCount      int           `json:"turn_count"`
+	CostUSD        float64       `json:"cost_usd,omitempty"`
 	Messages       []llm.Message `json:"messages"`
 	Blocks         []Block       `json:"blocks,omitempty"`
 }
@@ -56,6 +57,7 @@ type Summary struct {
 	Model          string    `json:"model"`
 	ThinkingEffort string    `json:"thinking_effort"`
 	TurnCount      int       `json:"turn_count"`
+	CostUSD        float64   `json:"cost_usd,omitempty"`
 }
 
 // Store persists Euler sessions as one JSON file per session inside dir.

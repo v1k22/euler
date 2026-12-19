@@ -546,3 +546,52 @@ func TestGoogleGeminiAdapterStreamingToolsAndThoughtSignature(t *testing.T) {
 		t.Fatalf("unexpected gemini usage: %+v", gotUsage)
 	}
 }
+
+func TestModelCostCalculationTiersAndLiveModelsParsing(t *testing.T) {
+	// DeepSeek direct: 1M prompt (600K cached @ $0.006/M, 400K uncached @ $0.30/M) + 500K output @ $1.20/M
+	// = 0.4*0.30 + 0.6*0.006 + 0.5*1.20 = 0.12 + 0.0036 + 0.60 = $0.7236
+	dsCost := DefaultModelCost("deepseek-flash")
+	got := CalculateCost(dsCost, Usage{
+		PromptTokens:         1_000_000,
+		PromptCacheHitTokens: 600_000,
+		CompletionTokens:     500_000,
+	})
+	if diff := got - 0.7236; diff < -1e-9 || diff > 1e-9 {
+		t.Fatalf("deepseek-flash cost = %.6f, want 0.7236", got)
+	}
+	if FormatCost(got) != "$0.724" {
+		t.Fatalf("FormatCost(%.6f) = %q, want $0.724", got, FormatCost(got))
+	}
+
+	// Tiered long-context pricing: claude-haiku-5-5 switches from $0.10/$0.50 to $0.50/$2.50 above 100K prompt tokens.
+	haiku := DefaultModelCost("opencode-go/claude-haiku-5-5")
+	highTier := CalculateCost(haiku, Usage{
+		PromptTokens:           200_000, // 100K uncached @ $0.50 + 50K cacheRead @ $0.05 + 50K cacheWrite @ $0.625
+		PromptCacheHitTokens:   50_000,
+		PromptCacheWriteTokens: 50_000,
+		CompletionTokens:       100_000, // 100K output @ $2.50
+	})
+	wantHigh := (100_000*0.50 + 50_000*0.05 + 50_000*0.625 + 100_000*2.50) / 1_000_000.0
+	if diff := highTier - wantHigh; diff < -1e-9 || diff > 1e-9 {
+		t.Fatalf("haiku high-tier cost = %.6f, want %.6f", highTier, wantHigh)
+	}
+
+	// Parse OpenCode Go live /models payload including TTL-map cache.write and overrides.
+	raw := []byte(`{"object":"list","data":[{
+		"id":"gpt-6-luna","name":"GPT-6 Luna","type":"chat","limit":{"context":1050000},
+		"api":{"responses":{"base_url":"https://opencode.ai/inference/go/openai/v1"}},
+		"cost":{"text":{
+			"input":{"price":0.1,"cache":{"read":0.01,"write":{"30m":0.125,"12h":0.25}},
+				"overrides":[{"when":{"context":{"gt":272000}},"price":0.2,"cache":{"read":0.02,"write":{"30m":0.25}}}]},
+			"output":{"price":0.5,"overrides":[{"when":{"context":{"gt":272000}},"price":0.75}]}
+		}}
+	}]}`)
+	models, err := parseModelsPayload(ProviderOpenCodeGo, DefaultOpenCodeGoBaseURL, raw)
+	if err != nil || len(models) != 1 || models[0].Cost == nil {
+		t.Fatalf("parseModelsPayload cost failed: models=%+v err=%v", models, err)
+	}
+	mc := models[0].Cost
+	if mc.Input != 0.1 || mc.Output != 0.5 || mc.CacheRead != 0.01 || mc.CacheWrite != 0.125 || len(mc.Tiers) != 1 || mc.Tiers[0].InputTokensAbove != 272000 || mc.Tiers[0].Output != 0.75 {
+		t.Fatalf("unexpected parsed ModelCost: %+v", mc)
+	}
+}

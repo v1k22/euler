@@ -71,7 +71,11 @@ func (a *Agent) SummarizeEnhancedBatch(
 	reply, _, err := a.client.StreamChatWithOptions(ctx, msgs, nil, llm.ChatOptions{
 		Model:          targetModel,
 		ThinkingEffort: "off",
-	}, llm.StreamCallbacks{})
+	}, llm.StreamCallbacks{
+		OnUsage: func(u llm.Usage) {
+			a.recordUsageCost(targetModel, u)
+		},
+	})
 	if err != nil {
 		return "", err
 	}

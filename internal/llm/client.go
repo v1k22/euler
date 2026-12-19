@@ -22,6 +22,7 @@ type Client struct {
 	providers       map[string]*ProviderConfig
 	providerOrder   []string
 	modelRoutes     map[string]ModelRoute
+	modelCosts      map[string]*ModelCost
 	model           string
 	thinkingEffort  string
 	sessionID       string
@@ -54,6 +55,7 @@ func NewClient(baseURL, apiKey, model, thinkingEffort string) *Client {
 		defaultProvider: ProviderDeepSeek,
 		providers:       make(map[string]*ProviderConfig),
 		modelRoutes:     make(map[string]ModelRoute),
+		modelCosts:      make(map[string]*ModelCost),
 		model:           NormalizeModelID(model),
 		thinkingEffort:  NormalizeEffort(thinkingEffort),
 		sessionID:       newEphemeralSessionID(),
@@ -286,7 +288,28 @@ func (c *Client) recordModelRoutes(models []ModelInfo) {
 				BaseURL: m.BaseURL,
 			}
 		}
+		if m.ID != "" && m.Cost != nil {
+			c.modelCosts[m.ID] = m.Cost
+		}
 	}
+}
+
+// ModelCost returns per-1M-token USD pricing for modelRef (using live /models pricing
+// if discovered, otherwise falling back to built-in provider pricing tables).
+func (c *Client) ModelCost(modelRef string) *ModelCost {
+	norm := NormalizeModelID(modelRef)
+	c.mu.RLock()
+	cost := c.modelCosts[norm]
+	c.mu.RUnlock()
+	if cost != nil {
+		return cost
+	}
+	return DefaultModelCost(norm)
+}
+
+// CalculateUsageCost computes the USD cost of usage billed under modelRef.
+func (c *Client) CalculateUsageCost(modelRef string, usage Usage) float64 {
+	return CalculateCost(c.ModelCost(modelRef), usage)
 }
 
 // ListModels fetches available chat models across all registered providers that have an API key.
@@ -388,6 +411,7 @@ func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]Model
 			API map[string]struct {
 				BaseURL string `json:"base_url"`
 			} `json:"api"`
+			Cost json.RawMessage `json:"cost"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -443,14 +467,21 @@ func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]Model
 			}
 		}
 
+		modelID := FormatModelRef(providerID, entry.ID)
+		cost := parseRawModelCost(entry.Cost)
+		if cost == nil {
+			cost = DefaultModelCost(modelID)
+		}
+
 		models = append(models, ModelInfo{
-			ID:            FormatModelRef(providerID, entry.ID),
+			ID:            modelID,
 			Provider:      providerID,
 			API:           chosenAPI,
 			BaseURL:       chosenBase,
 			Name:          entry.Name,
 			ContextWindow: ctxWin,
 			Effort:        effort,
+			Cost:          cost,
 		})
 	}
 	return models, nil

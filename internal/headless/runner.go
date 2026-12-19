@@ -31,6 +31,7 @@ type Result struct {
 	Answer         string
 	Model          string
 	ThinkingEffort string
+	CostUSD        float64
 }
 
 // Run executes a prompt turn without a TTY, streaming final answer text to Stdout,
@@ -71,6 +72,7 @@ func Run(ctx context.Context, ag *agent.Agent, store *session.Store, opts Option
 		createdAt = loaded.CreatedAt
 		blocks = append(blocks, loaded.Blocks...)
 		ag.SetHistory(loaded.Messages)
+		ag.SetSessionCostUSD(loaded.CostUSD)
 
 		if opts.ModelOverride == "" && loaded.Model != "" {
 			ag.SetModel(loaded.Model)
@@ -317,6 +319,7 @@ func Run(ctx context.Context, ag *agent.Agent, store *session.Store, opts Option
 			Model:          ag.Model(),
 			ThinkingEffort: ag.ThinkingEffort(),
 			TurnCount:      countUserTurns(history),
+			CostUSD:        ag.SessionCostUSD(),
 			Messages:       history,
 			Blocks:         blocks,
 		}
@@ -331,6 +334,7 @@ func Run(ctx context.Context, ag *agent.Agent, store *session.Store, opts Option
 		Answer:         allAnswers.String(),
 		Model:          ag.Model(),
 		ThinkingEffort: ag.ThinkingEffort(),
+		CostUSD:        ag.SessionCostUSD(),
 	}, nil
 }
 

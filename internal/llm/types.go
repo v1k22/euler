@@ -55,11 +55,12 @@ type PromptTokensDetails struct {
 
 // Usage reports token counts returned by /chat/completions.
 type Usage struct {
-	PromptTokens         int                  `json:"prompt_tokens"`
-	CompletionTokens     int                  `json:"completion_tokens"`
-	TotalTokens          int                  `json:"total_tokens"`
-	PromptCacheHitTokens int                  `json:"prompt_cache_hit_tokens,omitempty"`
-	PromptTokensDetails  *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens           int                  `json:"prompt_tokens"`
+	CompletionTokens       int                  `json:"completion_tokens"`
+	TotalTokens            int                  `json:"total_tokens"`
+	PromptCacheHitTokens   int                  `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheWriteTokens int                  `json:"prompt_cache_write_tokens,omitempty"`
+	PromptTokensDetails    *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
 }
 
 // EffectiveCacheHitTokens returns cached prompt tokens across both DeepSeek's
@@ -94,6 +95,7 @@ type ModelInfo struct {
 	Name          string          `json:"name,omitempty"`
 	ContextWindow int             `json:"context_window,omitempty"`
 	Effort        *ModelEffortCfg `json:"effort,omitempty"`
+	Cost          *ModelCost      `json:"cost,omitempty"`
 }
 
 // ModelEffortCfg lists supported reasoning effort levels for a model.
