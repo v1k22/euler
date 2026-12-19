@@ -71,7 +71,7 @@ func TestAppTwoHorizontalBarsAndScrollbackCommitFlow(t *testing.T) {
 		"I should run ls.",
 		"● Bash (ls)",
 		"Now summarize.",
-		"Euler",
+		"ℯuler",
 		"Found",
 		"main.go",
 		"AGENTS.md",
@@ -1018,7 +1018,7 @@ func TestMinimalisticViewLiveCounterFinishedSummaryAndSwitch(t *testing.T) {
 	}
 
 	ansCommitted := xansi.Strip(flushed[1])
-	if !strings.Contains(ansCommitted, "Euler") || !strings.Contains(ansCommitted, "All tests pass.") {
+	if !strings.Contains(ansCommitted, "ℯuler") || !strings.Contains(ansCommitted, "All tests pass.") {
 		t.Fatalf("expected final Euler answer committed cleanly, got:\n%s", ansCommitted)
 	}
 
@@ -1652,7 +1652,7 @@ func TestTerminalWidthResizeReflowsSessionTranscript(t *testing.T) {
 		if len([]rune(ln)) > 60 {
 			t.Fatalf("line exceeded new 60-col terminal width (%d runes): %q", len([]rune(ln)), ln)
 		}
-		if strings.Contains(ln, "Euler") || strings.Contains(ln, "paragraph") || strings.Contains(ln, "narrower") {
+		if strings.Contains(ln, "ℯuler") || strings.Contains(ln, "paragraph") || strings.Contains(ln, "narrower") {
 			narrowLines++
 		}
 	}

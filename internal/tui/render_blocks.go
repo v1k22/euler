@@ -356,7 +356,7 @@ func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 		return indentBlock(m.renderEnhancedSummary(b, cw))
 
 	case blockAnswer:
-		header := styleAnswerHeader.Render("Euler")
+		header := styleAnswerHeader.Render("ℯuler")
 		if b.active {
 			header = spin + " " + header
 		}
