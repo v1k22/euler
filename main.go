@@ -383,6 +383,7 @@ func main() {
 	app.SetThemesDir(themesDir)
 	app.SetSettingsStore(settingsStore, userSettings)
 	app.SetAuthStore(authStore)
+	app.SetCatalogPath(catalogPath)
 	if len(cachedModels) > 0 {
 		app.SetInitialModels(cachedModels)
 	}

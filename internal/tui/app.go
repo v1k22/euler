@@ -123,6 +123,8 @@ type App struct {
 	modelName         string
 	thinkingEffort    string
 	models            []llm.ModelInfo
+	catalogPath       string
+	catalogLoaded     bool
 	skills            []skills.Skill
 	baseSystemPrompt  string
 	skillsDirOverride string
@@ -274,14 +276,32 @@ func (m *App) SetThemesDir(dir string) {
 	m.loadAndApplyTheme(m.userSettings.Theme)
 }
 
-// SetInitialModels seeds the TUI model picker from ~/.euler/models.json before
-// background live model discovery finishes.
+// SetCatalogPath configures the local ~/.euler/models.json path written whenever
+// live model discovery runs (first launch or after /login).
+func (m *App) SetCatalogPath(path string) {
+	m.catalogPath = path
+}
+
+// SetInitialModels seeds the TUI model picker from ~/.euler/models.json and marks
+// the catalog loaded so Init() does not hit provider /models APIs on every startup.
 func (m *App) SetInitialModels(models []llm.ModelInfo) {
 	if len(models) == 0 {
 		return
 	}
 	m.models = ensureModelInList(append([]llm.ModelInfo(nil), models...), m.modelName)
+	m.catalogLoaded = true
 	m.syncModelContextWindow()
+}
+
+func (m *App) saveCatalogAsync(models []llm.ModelInfo) {
+	if m.catalogPath == "" || len(models) == 0 {
+		return
+	}
+	path := m.catalogPath
+	copied := append([]llm.ModelInfo(nil), models...)
+	go func() {
+		_ = llm.SaveCatalog(path, copied)
+	}()
 }
 
 func (m *App) loadAndApplyTheme(name string) {
@@ -355,7 +375,9 @@ func (m *App) Init(ctx *termui.Context) {
 	}
 	m.initialized = true
 	m.startBgWatcher(ctx)
-	m.fetchModelsAsync(ctx)
+	if !m.catalogLoaded {
+		m.fetchModelsAsync(ctx)
+	}
 }
 
 func (m *App) startBgWatcher(ctx *termui.Context) {
@@ -439,8 +461,10 @@ func (m *App) OnEvent(ev any, ctx *termui.Context) {
 	case modelsLoadedMsg:
 		if msg.err == nil && len(msg.models) > 0 {
 			m.models = ensureModelInList(msg.models, m.modelName)
+			m.catalogLoaded = true
 			m.syncModelContextWindow()
 			m.adjustModelScroll(len(m.filteredModels()))
+			m.saveCatalogAsync(msg.models)
 		}
 	case agentEventMsg:
 		m.handleAgentEvent(msg.event, ctx)

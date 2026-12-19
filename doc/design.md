@@ -378,6 +378,6 @@ This document records numbered architectural and technical design decisions for 
   - Extend `ModelInfo` with `MaxOutputTokens`, `SupportsThinking`, and `SupportsImages` populated live from DeepSeek `/models`, OpenCode Go `/models`, and ChatGPT `/v1/models`.
   - Add `euler update --models` to fetch live models across every authenticated provider, persist `~/.euler/models.json`, and print a concise per-provider count summary.
   - Add `euler --list-models [filter]` to print Pi's exact 6-column table (`provider`, `model`, `context`, `max-out`, `thinking`, `images`) from `~/.euler/models.json` (auto-fetching once if the cache doesn't exist yet).
-  - Seed `Client` routes/pricing and TUI initial `/model` entries from `~/.euler/models.json` on startup so newly discovered models work immediately in both TUI and headless (`-p`) modes.
+  - Seed `Client` routes/pricing and TUI initial `/model` entries from `~/.euler/models.json` on startup, and skip live `/models` network calls on startup whenever `~/.euler/models.json` is already populated (only fetching live on first-ever launch, after `/login`, or when the user explicitly runs `euler update --models`).
 - **Rationale:** Zero stale hardcoded model lists when providers add new models, instant offline `--list-models` & frame-0 TUI `/model` population, exact parity with `pi --list-models`, and unified storage under `~/.euler/`.
 - **Revisit If:** We later add automatic catalog TTL staleness notices.

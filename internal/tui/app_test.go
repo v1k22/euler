@@ -1801,3 +1801,26 @@ func TestLoginPickerListsChatGPTOAuthProvider(t *testing.T) {
 		}
 	}
 }
+
+func TestInitSkipsModelsFetchWhenCatalogLoaded(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called when catalog is cached", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	ag := agent.New(llm.NewClient(srv.URL, "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	app.SetInitialModels([]llm.ModelInfo{
+		{ID: "deepseek-flash", Provider: llm.ProviderDeepSeek, ContextWindow: 1048576},
+		{ID: "chatgpt/gpt-6.3-astra", Provider: llm.ProviderChatGPT, ContextWindow: 272000},
+	})
+	ctx := termui.NewTestContext(80, 24)
+	app.Init(ctx)
+	time.Sleep(50 * time.Millisecond)
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 /models API calls when cached catalog is loaded, got %d", got)
+	}
+}

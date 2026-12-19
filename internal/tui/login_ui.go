@@ -316,8 +316,10 @@ func (m *App) handleChatGPTOAuthDone(msg chatgptOAuthDoneMsg, ctx *termui.Contex
 
 	if len(msg.models) > 0 {
 		m.models = mergeProviderModels(m.models, llm.ProviderChatGPT, msg.models, m.modelName)
+		m.catalogLoaded = true
 		m.syncModelContextWindow()
 		m.adjustModelScroll(len(m.filteredModels()))
+		m.saveCatalogAsync(m.models)
 	}
 	m.commitBlock(transcriptBlock{
 		kind: blockSystem,
@@ -559,8 +561,10 @@ func (m *App) handleLoginVerified(msg loginVerifiedMsg, ctx *termui.Context) {
 	}
 	if len(msg.models) > 0 {
 		m.models = mergeProviderModels(m.models, msg.providerID, msg.models, m.modelName)
+		m.catalogLoaded = true
 		m.syncModelContextWindow()
 		m.adjustModelScroll(len(m.filteredModels()))
+		m.saveCatalogAsync(m.models)
 	}
 	m.commitBlock(transcriptBlock{
 		kind: blockSystem,
