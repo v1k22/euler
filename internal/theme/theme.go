@@ -281,10 +281,10 @@ func IronManTheme() Theme {
 		Subtle:       Fixed("#71717A"),
 		Tool:         Fixed("#FACC15"),
 		Success:      Fixed("#FACC15"),
-		AnswerHeader: Fixed("#F4A9A9"),
+		AnswerHeader: Fixed("#FACC15"),
 		Error:        Fixed("#EF4444"),
 		Answer:       Fixed("#D4D4D8"),
-		EnhancedStar: Fixed("#F4A9A9"),
+		EnhancedStar: Fixed("#FACC15"),
 		InlineCode:   Fixed("#F4A9A9"),
 		Heading:      Fixed("#FFFFFF"),
 		Wordmark: []ColorSpec{

@@ -83,7 +83,7 @@ func TestEnsureBuiltinFilesListAndCustomOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load iron-man: %v", err)
 	}
-	if loadedIronMan.Accent.Dark != "#F4A9A9" || loadedIronMan.AnswerHeader.Dark != "#F4A9A9" || loadedIronMan.EnhancedStar != loadedIronMan.AnswerHeader {
+	if loadedIronMan.Accent.Dark != "#F4A9A9" || loadedIronMan.AnswerHeader.Dark != "#FACC15" || loadedIronMan.EnhancedStar != loadedIronMan.AnswerHeader {
 		t.Fatalf("unexpected iron-man highlights: accent=%+v header=%+v star=%+v", loadedIronMan.Accent, loadedIronMan.AnswerHeader, loadedIronMan.EnhancedStar)
 	}
 	for _, bt := range Builtins() {
