@@ -112,12 +112,8 @@ func (c *Client) streamOpenAIResponses(
 	var reasoningCfg *responsesReasoning
 	normEffort := NormalizeEffort(effort)
 	if normEffort != "off" {
-		respEffort := normEffort
-		if prov.ID == ProviderChatGPT && respEffort == "max" {
-			respEffort = "xhigh"
-		}
 		reasoningCfg = &responsesReasoning{
-			Effort:  respEffort,
+			Effort:  normEffort,
 			Summary: "auto",
 		}
 	}

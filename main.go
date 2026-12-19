@@ -179,6 +179,19 @@ func main() {
 					if name == "" {
 						name = m.Slug
 					}
+					levels := make([]string, 0, len(m.SupportedReasoningLevels))
+					for _, rl := range m.SupportedReasoningLevels {
+						if lvl := strings.TrimSpace(rl.Effort); lvl != "" {
+							levels = append(levels, lvl)
+						}
+					}
+					if len(levels) == 0 {
+						levels = []string{"low", "medium", "high", "xhigh", "max"}
+					}
+					defLvl := strings.TrimSpace(m.DefaultReasoningLevel)
+					if defLvl == "" {
+						defLvl = "high"
+					}
 					out = append(out, llm.ModelInfo{
 						ID:            llm.FormatModelRef(llm.ProviderChatGPT, m.Slug),
 						Provider:      llm.ProviderChatGPT,
@@ -187,8 +200,8 @@ func main() {
 						Name:          name + " (ChatGPT)",
 						ContextWindow: int(m.Context),
 						Effort: &llm.ModelEffortCfg{
-							SupportedLevels: []string{"low", "medium", "high", "xhigh"},
-							DefaultLevel:    "high",
+							SupportedLevels: levels,
+							DefaultLevel:    defLvl,
 						},
 					})
 				}

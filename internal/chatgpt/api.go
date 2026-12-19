@@ -12,12 +12,20 @@ import (
 	"strings"
 )
 
+// ReasoningLevel describes a supported reasoning effort level advertised by OpenAI /v1/models.
+type ReasoningLevel struct {
+	Effort      string `json:"effort"`
+	Description string `json:"description,omitempty"`
+}
+
 // Model describes an eligible ChatGPT plan model returned by GET /v1/models.
 type Model struct {
-	Slug       string `json:"slug"`
-	Name       string `json:"display_name"`
-	Visibility string `json:"visibility"`
-	Context    int64  `json:"context_window"`
+	Slug                     string           `json:"slug"`
+	Name                     string           `json:"display_name"`
+	Visibility               string           `json:"visibility"`
+	Context                  int64            `json:"context_window"`
+	DefaultReasoningLevel    string           `json:"default_reasoning_level,omitempty"`
+	SupportedReasoningLevels []ReasoningLevel `json:"supported_reasoning_levels,omitempty"`
 }
 
 func (p *Profile) request(ctx context.Context, path string, payload []byte) (io.ReadCloser, error) {

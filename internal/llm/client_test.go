@@ -663,7 +663,7 @@ func TestChatGPTProviderDynamicTokenStoreFalseAndModels(t *testing.T) {
 		t.Fatalf("expected store=false, stream=true, model=gpt-5.4; got %+v", gotBody)
 	}
 	reasoningCfg, _ := gotBody["reasoning"].(map[string]any)
-	if reasoningCfg["effort"] != "xhigh" {
-		t.Fatalf("expected chatgpt effort max clamped to xhigh, got %+v", reasoningCfg)
+	if reasoningCfg["effort"] != "max" {
+		t.Fatalf("expected chatgpt effort max passed through natively, got %+v", reasoningCfg)
 	}
 }
