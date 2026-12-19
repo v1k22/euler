@@ -223,7 +223,7 @@ func DefaultTheme() Theme {
 		AnswerHeader: Adaptive("#047857", "#34D399"),
 		Error:        Adaptive("#B91C1C", "#F87171"),
 		Answer:       Adaptive("#111827", "#F3F4F6"),
-		EnhancedStar: Adaptive("#6D28D9", "#A78BFA"),
+		EnhancedStar: Adaptive("#047857", "#34D399"),
 		InlineCode:   Adaptive("#1D4ED8", "#60A5FA"),
 		Wordmark: []ColorSpec{
 			Adaptive("#2563EB", "#93C5FD"),
@@ -284,7 +284,7 @@ func IronManTheme() Theme {
 		AnswerHeader: Fixed("#F4A9A9"),
 		Error:        Fixed("#EF4444"),
 		Answer:       Fixed("#D4D4D8"),
-		EnhancedStar: Fixed("#FACC15"),
+		EnhancedStar: Fixed("#F4A9A9"),
 		InlineCode:   Fixed("#F4A9A9"),
 		Heading:      Fixed("#FFFFFF"),
 		Wordmark: []ColorSpec{
@@ -345,7 +345,7 @@ func MergeWithDefault(t Theme) Theme {
 		t.Answer = base.Answer
 	}
 	if t.EnhancedStar.IsEmpty() {
-		t.EnhancedStar = base.EnhancedStar
+		t.EnhancedStar = t.AnswerHeader
 	}
 	if t.InlineCode.IsEmpty() {
 		t.InlineCode = base.InlineCode
