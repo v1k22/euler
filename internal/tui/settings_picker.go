@@ -22,7 +22,7 @@ const (
 	settingImportSkillsKey       = "import-skills"
 	settingThemesKey             = "themes"
 
-	maxVisibleThemes = 9
+	maxVisibleThemes = 10
 )
 
 type settingsStep int

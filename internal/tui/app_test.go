@@ -1717,13 +1717,14 @@ func TestSettingsThemesListAndBatmanSwitch(t *testing.T) {
 	}
 
 	listView := xansi.Strip(app.View())
-	for _, want := range []string{"Themes", "default", "batman", "iron-man", "spider-man", "hulk", "black-panther", "superman", "captain-america", "wonder-woman"} {
+	for _, want := range []string{"Themes", "default", "plain", "batman", "iron-man", "spider-man", "hulk", "black-panther", "superman", "captain-america", "wonder-woman"} {
 		if !strings.Contains(listView, want) {
 			t.Fatalf("expected %q in themes list view:\n%s", want, listView)
 		}
 	}
 
-	// 2. Move down to "batman" and press Enter -> applies Batman theme, saves to settings.json, and re-renders screen.
+	// 2. Navigate down to "batman" (past "plain") and press Enter -> applies Batman theme, saves to settings.json, and re-renders screen.
+	app.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
 	app.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
 	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
 	if app.mode != modePrompt || app.activeTheme.Name != "batman" {

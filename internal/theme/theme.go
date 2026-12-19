@@ -14,6 +14,7 @@ import (
 
 const (
 	DefaultName        = "default"
+	PlainName          = "plain"
 	BatmanName         = "batman"
 	IronManName        = "iron-man"
 	SpiderManName      = "spider-man"
@@ -238,6 +239,56 @@ func DefaultTheme() Theme {
 			Adaptive("#1D4ED8", "#3B82F6"),
 			Adaptive("#1E40AF", "#3B82F6"),
 		},
+	}
+}
+
+// IsMonochrome reports whether every semantic color in t resolves to the same
+// single color (e.g., the built-in "plain" theme: pure black on light terminals,
+// pure white on dark terminals) so Markdown syntax highlighting also stays single-color.
+func (t Theme) IsMonochrome() bool {
+	base := t.Answer
+	if base.IsEmpty() {
+		return false
+	}
+	tokens := []ColorSpec{
+		t.User, t.Accent, t.BarActive, t.BarInactive, t.Muted, t.Subtle,
+		t.Tool, t.Success, t.AnswerHeader, t.Error, t.EnhancedStar, t.InlineCode,
+	}
+	for _, c := range tokens {
+		if !c.IsEmpty() && c != base {
+			return false
+		}
+	}
+	if !t.Heading.IsEmpty() && t.Heading != base {
+		return false
+	}
+	return true
+}
+
+// PlainTheme returns a pure single-color monochrome theme: black (#000000) on light
+// terminals and white (#FFFFFF) on dark terminals, relying solely on bold, italic,
+// underline, and layout for visual hierarchy.
+func PlainTheme() Theme {
+	mono := Adaptive("#000000", "#FFFFFF")
+	return Theme{
+		Name:         PlainName,
+		Description:  "Pure single-color monochrome (black on light, white on dark) with bold/italic/underline",
+		Mode:         "auto",
+		User:         mono,
+		Accent:       mono,
+		BarActive:    mono,
+		BarInactive:  mono,
+		Muted:        mono,
+		Subtle:       mono,
+		Tool:         mono,
+		Success:      mono,
+		AnswerHeader: mono,
+		Error:        mono,
+		Answer:       mono,
+		EnhancedStar: mono,
+		InlineCode:   mono,
+		Heading:      mono,
+		Wordmark:     []ColorSpec{mono, mono, mono, mono, mono},
 	}
 }
 
@@ -493,6 +544,7 @@ func WonderWomanTheme() Theme {
 func Builtins() []Theme {
 	return []Theme{
 		DefaultTheme(),
+		PlainTheme(),
 		BatmanTheme(),
 		IronManTheme(),
 		SpiderManTheme(),

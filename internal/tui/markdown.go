@@ -64,7 +64,31 @@ func (r *markdownRenderer) styleConfig() ansi.StyleConfig {
 	cfg.Code.Prefix = ""
 	cfg.Code.Suffix = ""
 
-	if t.Name != theme.DefaultName {
+	if t.IsMonochrome() {
+		mono := t.Answer.ResolveHex(mode, useDark)
+		cfg.Document.Color = &mono
+		cfg.Heading.Color = &mono
+		cfg.H1.Color = &mono
+		cfg.H2.Color = &mono
+		cfg.H3.Color = &mono
+		cfg.H4.Color = &mono
+		cfg.H5.Color = &mono
+		cfg.H6.Color = &mono
+		cfg.Code.Color = &mono
+		cfg.CodeBlock.Color = &mono
+		cfg.CodeBlock.Chroma = nil
+		cfg.Link.Color = &mono
+		cfg.LinkText.Color = &mono
+		cfg.Strong.Color = &mono
+		cfg.Strong.Bold = &truth
+		cfg.Emph.Color = &mono
+		cfg.Emph.Italic = &truth
+		cfg.BlockQuote.Color = &mono
+		cfg.HorizontalRule.Color = &mono
+		cfg.List.Color = &mono
+		cfg.Item.Color = &mono
+		cfg.Enumeration.Color = &mono
+	} else if t.Name != theme.DefaultName {
 		if ansColor := t.Answer.ResolveHex(mode, useDark); ansColor != "" {
 			cfg.Document.Color = &ansColor
 		}

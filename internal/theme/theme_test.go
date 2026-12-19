@@ -95,7 +95,7 @@ func TestEnsureBuiltinFilesListAndCustomOverride(t *testing.T) {
 
 	list := List(dir)
 	wantOrder := []string{
-		"default", "batman", "iron-man", "spider-man", "hulk", "black-panther",
+		"default", "plain", "batman", "iron-man", "spider-man", "hulk", "black-panther",
 		"superman", "captain-america", "wonder-woman", "gotham-custom",
 	}
 	if len(list) != len(wantOrder) {
@@ -105,6 +105,17 @@ func TestEnsureBuiltinFilesListAndCustomOverride(t *testing.T) {
 		if list[i].Name != want {
 			t.Fatalf("theme[%d] = %q, want %q", i, list[i].Name, want)
 		}
+	}
+	// Verify plain theme is single-color monochrome (black on light, white on dark).
+	plain, err := Load(dir, "plain")
+	if err != nil {
+		t.Fatalf("Load plain: %v", err)
+	}
+	if !plain.IsMonochrome() || plain.Mode != "auto" || plain.Answer.Light != "#000000" || plain.Answer.Dark != "#FFFFFF" {
+		t.Fatalf("unexpected plain theme: %+v", plain)
+	}
+	if DefaultTheme().IsMonochrome() || BatmanTheme().IsMonochrome() {
+		t.Fatal("expected default and batman themes not to report IsMonochrome")
 	}
 	// Verify light-mode superhero themes declare mode="light".
 	for _, name := range []string{"superman", "captain-america", "wonder-woman"} {
