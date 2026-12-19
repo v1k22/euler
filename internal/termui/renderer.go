@@ -150,11 +150,11 @@ func (r *Renderer) prepareLiveLines(liveView string) []string {
 	raw := strings.Split(liveView, "\n")
 	lines := make([]string, len(raw))
 	for i, line := range raw {
-		// Strip stray CR and clamp each live line to terminal width so auto-wrap
-		// never desynchronizes our tracked row offsets.
-		clean := strings.TrimRight(line, "\r")
+		// Strip stray CR and trailing padding spaces, and clamp each live line
+		// to terminal width so auto-wrap never desynchronizes tracked row offsets.
+		clean := TrimRightSpacesANSI(line)
 		if r.width > 0 {
-			clean = xansi.Truncate(clean, r.width, "")
+			clean = TrimRightSpacesANSI(xansi.Truncate(clean, r.width, ""))
 		}
 		lines[i] = clean
 	}
@@ -283,12 +283,15 @@ func writeCommittedBlock(buf *bytes.Buffer, block string, width int) {
 	if block == "" {
 		return
 	}
+	// Strip right-padded spaces before wrapping so invisible trailing padding
+	// never wraps onto phantom blank lines in terminal scrollback or copy-paste.
+	block = TrimLinesRightSpacesANSI(block)
 	if width > 0 {
-		block = xansi.Hardwrap(block, width, true)
+		block = xansi.Wrap(block, width, "")
 	}
 	lines := strings.Split(block, "\n")
 	for _, line := range lines {
-		buf.WriteString(strings.TrimRight(line, "\r"))
+		buf.WriteString(TrimRightSpacesANSI(line))
 		buf.WriteString(clearEOL)
 		buf.WriteString("\r\n")
 	}

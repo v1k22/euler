@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"euler/internal/bgjob"
+	"euler/internal/termui"
 )
 
 var eulerWordmarkRows = []string{
@@ -215,29 +216,45 @@ func (m *App) renderEnhancedSummary(b *transcriptBlock, cw int) string {
 	return styleEnhancedStar.Render("✦") + " " + styleAnswerBody.Render(trimmed)
 }
 
+// indentBlock strips invisible trailing spaces (including ANSI-wrapped padding from
+// Glamour or Lipgloss) and prefixes each non-empty line with a single leading space
+// without right-padding shorter lines into a rectangular space block.
+func indentBlock(s string) string {
+	trimmed := termui.TrimLinesRightSpacesANSI(s)
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	for i, ln := range lines {
+		if ln != "" {
+			lines[i] = " " + ln
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // renderBlock formats a single transcriptBlock for either live preview or permanent scrollback commit.
 func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 	cw := m.contentWidth()
-	padBlock := lipgloss.NewStyle().PaddingLeft(1)
 	spin := m.spinnerView()
 
 	switch b.kind {
 	case blockUser:
 		wrapped := styleUserText.Width(cw - 2).Render(b.text)
-		line := padBlock.Render(lipgloss.JoinHorizontal(lipgloss.Top, styleUserPrefix.Render("❯ "), wrapped))
+		line := indentBlock(lipgloss.JoinHorizontal(lipgloss.Top, styleUserPrefix.Render("❯ "), wrapped))
 		if showTurnDivider {
 			divWidth := cw * 30 / 100
 			if divWidth < 1 {
 				divWidth = 1
 			}
-			divider := padBlock.Render(styleTurnDivider.Render(strings.Repeat("─", divWidth)))
+			divider := indentBlock(styleTurnDivider.Render(strings.Repeat("─", divWidth)))
 			return divider + "\n" + line
 		}
 		return line
 
 	case blockThinking:
 		if !m.isExpandedView() {
-			return padBlock.Render(m.renderCompactThinking(b, cw, spin))
+			return indentBlock(m.renderCompactThinking(b, cw, spin))
 		}
 		label := "Thinking ..."
 		if b.iteration > 1 {
@@ -255,14 +272,14 @@ func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 		}
 		bodyText := strings.TrimSpace(b.text)
 		if bodyText == "" {
-			return padBlock.Render(header)
+			return indentBlock(header)
 		}
 		body := styleThinkingBody.Width(cw - 2).Render(bodyText)
-		return padBlock.Render(lipgloss.JoinVertical(lipgloss.Left, header, body))
+		return indentBlock(header + "\n" + body)
 
 	case blockToolCall:
 		if !m.isExpandedView() {
-			return padBlock.Render(m.renderCompactToolCall(b, cw, spin))
+			return indentBlock(m.renderCompactToolCall(b, cw, spin))
 		}
 		var status string
 		if b.background {
@@ -280,9 +297,9 @@ func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 			cmdLine := styleToolCommand.Width(cw - 2).Render("$ " + b.command)
 			if !b.active && b.exitCode != 0 && strings.TrimSpace(b.output) != "" {
 				outBox := styleToolOutput.Width(cw - 2).Render(truncateLines(strings.TrimRight(b.output, "\n"), maxDisplayToolLines))
-				return padBlock.Render(lipgloss.JoinVertical(lipgloss.Left, status, cmdLine, outBox))
+				return indentBlock(strings.Join([]string{status, cmdLine, outBox}, "\n"))
 			}
-			return padBlock.Render(lipgloss.JoinVertical(lipgloss.Left, status, cmdLine))
+			return indentBlock(status + "\n" + cmdLine)
 		}
 
 		if b.active {
@@ -308,11 +325,11 @@ func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 			outBox := styleToolOutput.Width(cw - 2).Render(outText)
 			parts = append(parts, outBox)
 		}
-		return padBlock.Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
+		return indentBlock(strings.Join(parts, "\n"))
 
 	case blockBgDone:
 		if !m.isExpandedView() {
-			return padBlock.Render(m.renderCompactBgDone(b, cw))
+			return indentBlock(m.renderCompactBgDone(b, cw))
 		}
 		var status string
 		title := "Background · " + b.jobID
@@ -329,10 +346,10 @@ func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 			outText = "(no output)"
 		}
 		outBox := styleToolOutput.Width(cw - 2).Render(outText)
-		return padBlock.Render(lipgloss.JoinVertical(lipgloss.Left, status, cmdLine, outBox))
+		return indentBlock(strings.Join([]string{status, cmdLine, outBox}, "\n"))
 
 	case blockEnhancedSummary:
-		return padBlock.Render(m.renderEnhancedSummary(b, cw))
+		return indentBlock(m.renderEnhancedSummary(b, cw))
 
 	case blockAnswer:
 		header := styleAnswerHeader.Render("Euler")
@@ -341,18 +358,18 @@ func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 		}
 		body := m.renderAnswerMarkdown(b, cw)
 		if body == "" {
-			return padBlock.Render(header)
+			return indentBlock(header)
 		}
-		return padBlock.Render(lipgloss.JoinVertical(lipgloss.Left, header, body))
+		return indentBlock(header + "\n" + body)
 
 	case blockError:
-		return padBlock.Render(styleErrorBlock.Width(cw).Render("Error: " + b.text))
+		return indentBlock(styleErrorBlock.Width(cw).Render("Error: " + b.text))
 
 	case blockSystem:
-		return padBlock.Render(styleSystemNotice.Width(cw).Render("• " + b.text))
+		return indentBlock(styleSystemNotice.Width(cw).Render("• " + b.text))
 
 	case blockCompacted:
-		return padBlock.Render(styleTurnDivider.Render("-------- compacted -------"))
+		return indentBlock(styleTurnDivider.Render("-------- compacted -------"))
 	}
 
 	return ""

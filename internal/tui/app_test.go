@@ -1574,3 +1574,33 @@ func TestStickyDefaultModelAcrossNewAndResume(t *testing.T) {
 		t.Fatalf("expected /new to restore sticky default model opencode-go/claude-haiku-5-5, got app=%q ag=%q", app.modelName, ag.Model())
 	}
 }
+
+func TestRenderedMarkdownAnswerHasNoTrailingPaddingSpaces(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(144, 30)
+	app.OnResize(144, 30, ctx)
+
+	md := "Understood. Operating picture:\n\n## Run procedure\n1. `cd /root/local-bench`.\n2. Label / parallelism: `<short>-<YYYYMMDD>`, append `-b` if `results/runs/<LABEL>` exists. `--parallel 20` for `github-copilot/*`, ≤3 for other cloud providers, 2 for local vLLM, 1 for `meta/*`.\n3. Candidate gets `pi -p --mode json --no-session --no-tools ... --system-prompt \"$(cat EXAM_SYSTEM_PROMPT.md)\"` with each question's `prompt.md` verbatim."
+	b := transcriptBlock{kind: blockAnswer, text: md}
+	rendered := app.renderBlock(&b, false)
+
+	var buf strings.Builder
+	r := termui.NewRenderer(&buf, 144, 30)
+	if err := r.CommitOnly([]string{rendered}); err != nil {
+		t.Fatalf("CommitOnly: %v", err)
+	}
+	plain := strings.ReplaceAll(xansi.Strip(buf.String()), "\r\n", "\n")
+	lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
+	for i, ln := range lines {
+		if strings.HasSuffix(ln, " ") {
+			t.Fatalf("line %d has trailing padding spaces: %q", i, ln)
+		}
+		if strings.TrimSpace(ln) == "" && ln != "" {
+			t.Fatalf("line %d is a phantom whitespace-only line: %q", i, ln)
+		}
+	}
+	if strings.Contains(plain, "\n\n\n") {
+		t.Fatalf("unexpected double blank lines in committed answer:\n%s", plain)
+	}
+}

@@ -79,3 +79,36 @@ func TestRendererDiffCommitAndShrink(t *testing.T) {
 		t.Fatalf("expected replayed block and live prompt after reset, got %q", resetOut)
 	}
 }
+
+func TestTrimRightSpacesANSIAndCommittedNoPhantomBlankLines(t *testing.T) {
+	// Glamour-style ANSI-wrapped trailing spaces must be stripped completely.
+	glamourLine := "\x1b[38;5;252mHello world.\x1b[0m\x1b[38;5;252m \x1b[0m\x1b[38;5;252m \x1b[0m\x1b[38;5;252m \x1b[0m"
+	if got := TrimRightSpacesANSI(glamourLine); got != "\x1b[38;5;252mHello world.\x1b[0m" {
+		t.Fatalf("TrimRightSpacesANSI(glamourLine) = %q", got)
+	}
+
+	// Whitespace-only styled line collapses to genuinely empty "".
+	glamourBlank := "\x1b[38;5;252m \x1b[0m\x1b[38;5;252m \x1b[0m"
+	if got := TrimRightSpacesANSI(glamourBlank); got != "" {
+		t.Fatalf("TrimRightSpacesANSI(glamourBlank) = %q, want empty", got)
+	}
+
+	// Unclosed ANSI color before trailing spaces appends SGR reset.
+	unclosed := "\x1b[32mgreen text   "
+	if got := TrimRightSpacesANSI(unclosed); got != "\x1b[32mgreen text\x1b[0m" {
+		t.Fatalf("TrimRightSpacesANSI(unclosed) = %q", got)
+	}
+
+	// Committed block with lines right-padded past terminal width must NOT wrap
+	// invisible trailing spaces onto phantom blank lines.
+	var out bytes.Buffer
+	r := NewRenderer(&out, 40, 20)
+	padded := "Line one" + strings.Repeat(" ", 40) + "\nLine two" + strings.Repeat(" ", 40)
+	if err := r.CommitOnly([]string{padded}); err != nil {
+		t.Fatalf("CommitOnly: %v", err)
+	}
+	want := syncStart + "Line one" + clearEOL + "\r\nLine two" + clearEOL + "\r\n" + syncEnd
+	if out.String() != want {
+		t.Fatalf("CommitOnly padded =\n%q\nwant:\n%q", out.String(), want)
+	}
+}

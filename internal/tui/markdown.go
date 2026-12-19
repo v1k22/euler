@@ -7,6 +7,8 @@ import (
 	"github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
+
+	"euler/internal/termui"
 )
 
 // markdownRenderer wraps charmbracelet/glamour with a compact chat-friendly
@@ -104,9 +106,9 @@ func (r *markdownRenderer) Render(md string, width int, streaming bool) string {
 
 	out, err := tr.Render(trimmed)
 	if err != nil {
-		return styleAnswerBody.Width(width).Render(trimmed)
+		return termui.TrimLinesRightSpacesANSI(styleAnswerBody.Width(width).Render(trimmed))
 	}
-	return strings.Trim(out, "\n")
+	return termui.TrimLinesRightSpacesANSI(strings.Trim(out, "\n"))
 }
 
 // closeOpenFences appends a closing code fence if md currently contains an

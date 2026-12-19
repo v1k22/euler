@@ -133,6 +133,7 @@ echo "list go files" | ./euler -p -
     │   ├── runner.go          # Non-interactive (-p) runner: stdout answer, stderr trace/session ID, session save/resume
     │   └── runner_test.go     # Unit tests for headless runs, model prefix normalization, and -s resume
     ├── termui/
+    │   ├── ansi.go            # ANSI-aware trailing-space trimmer (clean copy-paste & wrap safety)
     │   ├── key.go             # Raw-mode CSI/SS3/UTF-8/Kitty & bracketed-paste key decoder
     │   ├── input.go           # UTF-8 word-wrapping text input widget with readline editing, vertical nav, & paste chips
     │   ├── renderer.go        # Synchronized (CSI 2026) differential inline renderer + scrollback commits
