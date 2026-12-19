@@ -505,7 +505,7 @@ func TestTurnDividerSeparatesUserAssistantPairs(t *testing.T) {
 	ctx := termui.NewTestContext(80, 28)
 	app.OnResize(80, 28, ctx)
 
-	divider := strings.Repeat("─", 76)
+	divider := strings.Repeat("─", 76*30/100)
 
 	// First user prompt should NOT have a turn divider.
 	app.commitBlock(transcriptBlock{kind: blockUser, text: "first question"}, ctx)

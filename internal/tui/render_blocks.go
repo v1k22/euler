@@ -226,7 +226,11 @@ func (m *App) renderBlock(b *transcriptBlock, showTurnDivider bool) string {
 		wrapped := styleUserText.Width(cw - 2).Render(b.text)
 		line := padBlock.Render(lipgloss.JoinHorizontal(lipgloss.Top, styleUserPrefix.Render("❯ "), wrapped))
 		if showTurnDivider {
-			divider := padBlock.Render(styleTurnDivider.Render(strings.Repeat("─", cw)))
+			divWidth := cw * 30 / 100
+			if divWidth < 1 {
+				divWidth = 1
+			}
+			divider := padBlock.Render(styleTurnDivider.Render(strings.Repeat("─", divWidth)))
 			return divider + "\n" + line
 		}
 		return line
