@@ -40,18 +40,23 @@ func (m *App) renderStartupBanner() string {
 		skillsPart = fmt.Sprintf("  ·  %d skills", len(m.skills))
 	}
 
-	hintLine := " Type a prompt below and press Enter (/login, /model, /effort, /views, /skills, /q)."
+	cw := m.contentWidth()
+	hintText := "Type a prompt below and press Enter (/login, /model, /effort, /views, /skills, /q)."
 	if m.agent != nil && !m.agent.HasAPIKey() {
-		hintLine = " No API key configured for active provider — run /login to add your DeepSeek or OpenCode Go key."
+		hintText = "No API key configured for active provider — run /login to add your DeepSeek or OpenCode Go key."
 	}
 
-	return lipgloss.JoinVertical(
-		lipgloss.Left,
+	metaLine := styleHeaderMeta.Render(" "+m.modelName+"  ·  thinking: ") +
+		renderFooterEffortValue(m.thinkingEffort) +
+		styleHeaderMeta.Render("  ·  tool: bash"+skillsPart)
+	hintLine := indentBlock(styleHeaderMeta.Width(cw).Render(hintText))
+
+	return strings.Join([]string{
 		header,
 		"",
-		styleHeaderMeta.Render(" "+m.modelName+"  ·  thinking: ")+renderFooterEffortValue(m.thinkingEffort)+styleHeaderMeta.Render("  ·  tool: bash"+skillsPart),
-		styleHeaderMeta.Render(hintLine),
-	)
+		metaLine,
+		hintLine,
+	}, "\n")
 }
 
 func (m *App) contentWidth() int {
@@ -163,7 +168,6 @@ func formatChainCounts(s innerChainSummary) string {
 //	Finished: ▸ Thought 3 times, Tool call 2 times · 18.4s
 //	Live:     ⠋ Thought 2 times, Tool call 1 time · 7.2s, Currently Bash: (go test ./...)
 func (m *App) renderMinimalisticChain(s innerChainSummary, cw int, spin string) string {
-	padBlock := lipgloss.NewStyle().PaddingLeft(1)
 	counts := formatChainCounts(s)
 	durStr := ""
 	if s.totalDuration > 0 {
@@ -171,7 +175,7 @@ func (m *App) renderMinimalisticChain(s innerChainSummary, cw int, spin string) 
 	}
 
 	if !s.active {
-		return padBlock.Render("▸ " + styleHeaderMeta.Render(counts+durStr))
+		return indentBlock("▸ " + styleHeaderMeta.Render(counts+durStr))
 	}
 
 	basePlain := "⠋ " + counts + durStr
@@ -203,7 +207,7 @@ func (m *App) renderMinimalisticChain(s innerChainSummary, cw int, spin string) 
 	default:
 		line = spin + " " + styleHeaderMeta.Render(counts+durStr)
 	}
-	return padBlock.Render(line)
+	return indentBlock(line)
 }
 
 func (m *App) renderEnhancedSummary(b *transcriptBlock, cw int) string {

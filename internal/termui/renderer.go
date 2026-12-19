@@ -44,6 +44,19 @@ func NewRenderer(out io.Writer, width, height int) *Renderer {
 	}
 }
 
+// SetSize updates the renderer's tracked terminal dimensions without emitting
+// any terminal output (used before an atomic ResetAndCommitAndRender).
+func (r *Renderer) SetSize(width, height int) {
+	if width <= 0 {
+		width = 80
+	}
+	if height <= 0 {
+		height = 24
+	}
+	r.width = width
+	r.height = height
+}
+
 // Resize updates terminal dimensions and clears the existing live region so the
 // next Render starts cleanly without stale wrapped rows.
 func (r *Renderer) Resize(width, height int) error {

@@ -1604,3 +1604,67 @@ func TestRenderedMarkdownAnswerHasNoTrailingPaddingSpaces(t *testing.T) {
 		t.Fatalf("unexpected double blank lines in committed answer:\n%s", plain)
 	}
 }
+
+func TestTerminalWidthResizeReflowsSessionTranscript(t *testing.T) {
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	ctx := termui.NewTestContext(120, 30)
+
+	app.Init(ctx)
+	_ = ctx.DrainCommitted()
+	// Startup OnResize with identical dimensions must not trigger a redundant screen reset.
+	app.OnResize(120, 30, ctx)
+	if ctx.TakeResetScreen() {
+		t.Fatal("expected no screen reset when startup OnResize width matches Init width")
+	}
+
+	longAnswer := "This is a long Markdown paragraph explaining how Euler reflows committed session text cleanly whenever the terminal window is dragged narrower or wider."
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "first prompt"}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockAnswer, text: longAnswer}, ctx)
+	app.commitBlock(transcriptBlock{kind: blockUser, text: "second prompt"}, ctx)
+	_ = ctx.DrainCommitted()
+
+	// Height-only resize updates height without wiping scrollback.
+	app.OnResize(120, 40, ctx)
+	if ctx.TakeResetScreen() {
+		t.Fatal("expected height-only resize not to reset scrollback")
+	}
+
+	// Narrowing terminal width triggers atomic screen reset and re-wraps transcript + 30% divider to 60 cols.
+	app.OnResize(60, 40, ctx)
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected width resize to request screen reset for transcript reflow")
+	}
+	narrowCommitted := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(narrowCommitted, "first prompt") || !strings.Contains(narrowCommitted, "second prompt") {
+		t.Fatalf("expected full session transcript replayed on resize:\n%s", narrowCommitted)
+	}
+	// 30% divider for cw = 60-4 = 56 -> 16 dashes (must NOT still have the old 120-col 34-dash divider).
+	wantNarrowDiv := strings.Repeat("─", 56*30/100)
+	oldWideDiv := strings.Repeat("─", 116*30/100)
+	if !strings.Contains(narrowCommitted, wantNarrowDiv) || strings.Contains(narrowCommitted, oldWideDiv) {
+		t.Fatalf("expected 30%% divider resized to %d dashes, not %d:\n%s", len([]rune(wantNarrowDiv)), len([]rune(oldWideDiv)), narrowCommitted)
+	}
+	narrowLines := 0
+	for _, ln := range strings.Split(narrowCommitted, "\n") {
+		if len([]rune(ln)) > 60 {
+			t.Fatalf("line exceeded new 60-col terminal width (%d runes): %q", len([]rune(ln)), ln)
+		}
+		if strings.Contains(ln, "Euler") || strings.Contains(ln, "paragraph") || strings.Contains(ln, "narrower") {
+			narrowLines++
+		}
+	}
+
+	// Widening terminal back to 120 cols reflows answer back out across wider lines.
+	app.OnResize(120, 40, ctx)
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected widening terminal to reflow transcript")
+	}
+	wideCommitted := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(wideCommitted, oldWideDiv) {
+		t.Fatalf("expected widened 30%% divider (%d dashes) after resizing back to 120 cols:\n%s", len([]rune(oldWideDiv)), wideCommitted)
+	}
+	if narrowLines == 0 {
+		t.Fatalf("expected re-rendered answer content in narrow output:\n%s", narrowCommitted)
+	}
+}

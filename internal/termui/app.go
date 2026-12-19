@@ -177,10 +177,22 @@ func Run(prog Program) error {
 		}
 	}()
 
-	// Listen for terminal resize signals.
-	winchCh := make(chan os.Signal, 4)
+	// Listen for terminal resize signals and debounce rapid window-drag bursts
+	// so scrollback reflow renders once cleanly per resize gesture.
+	winchCh := make(chan os.Signal, 8)
 	signal.Notify(winchCh, syscall.SIGWINCH)
 	defer signal.Stop(winchCh)
+
+	const resizeDebounce = 35 * time.Millisecond
+	var (
+		resizeTimer *time.Timer
+		resizeCh    <-chan time.Time
+	)
+	defer func() {
+		if resizeTimer != nil {
+			resizeTimer.Stop()
+		}
+	}()
 
 	ticker := time.NewTicker(defaultTickPeriod)
 	defer ticker.Stop()
@@ -215,14 +227,37 @@ func Run(prog Program) error {
 			}
 
 		case <-winchCh:
+			if resizeTimer == nil {
+				resizeTimer = time.NewTimer(resizeDebounce)
+			} else {
+				if !resizeTimer.Stop() {
+					select {
+					case <-resizeTimer.C:
+					default:
+					}
+				}
+				resizeTimer.Reset(resizeDebounce)
+			}
+			resizeCh = resizeTimer.C
+			continue
+
+		case <-resizeCh:
+			resizeCh = nil
 			w, h, err := term.GetSize(outFd)
 			if err == nil && w > 0 && h > 0 && (w != ctx.width || h != ctx.height) {
 				ctx.width = w
 				ctx.height = h
+				prog.OnResize(w, h, ctx)
+				if ctx.TakeResetScreen() {
+					renderer.SetSize(w, h)
+					if err := renderer.ResetAndCommitAndRender(ctx.DrainCommitted(), prog.View()); err != nil {
+						return err
+					}
+					continue
+				}
 				if err := renderer.Resize(w, h); err != nil {
 					return err
 				}
-				prog.OnResize(w, h, ctx)
 			}
 
 		case <-ticker.C:

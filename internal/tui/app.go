@@ -146,6 +146,7 @@ type App struct {
 	histIdx           int
 	width             int
 	height            int
+	initialized       bool
 	busy              bool
 	compacting        bool
 	spinnerIdx        int
@@ -277,6 +278,7 @@ func (m *App) Init(ctx *termui.Context) {
 		}
 		m.applyResumedSession(sess, ctx)
 	}
+	m.initialized = true
 	m.startBgWatcher(ctx)
 	m.fetchModelsAsync(ctx)
 }
@@ -309,11 +311,16 @@ func (m *App) stopBgWatcher() {
 	}
 }
 
-// OnResize updates terminal width/height and input widths.
+// OnResize updates terminal width/height and input widths, and reflows the entire
+// committed session transcript whenever the terminal width changes after startup.
 func (m *App) OnResize(width, height int, ctx *termui.Context) {
+	widthChanged := width != m.width
 	m.width = width
 	m.height = height
 	m.resizeInputs()
+	if m.initialized && widthChanged && ctx != nil {
+		m.rerenderTranscript(ctx)
+	}
 }
 
 func (m *App) resizeInputs() {
@@ -642,12 +649,20 @@ func (m *App) replayBlocks(ctx *termui.Context) {
 	seenUser := false
 
 	if m.isMinimalisticView() {
+		// If a minimalistic inner-chain is actively running, preserve its live group
+		// in View() and only replay blocks preceding it into scrollback.
+		replayEnd := len(m.blocks)
+		savedGroupStart := -1
+		if m.busy && m.chainGroupStart >= 0 && m.chainGroupStart <= len(m.blocks) {
+			replayEnd = m.chainGroupStart
+			savedGroupStart = m.chainGroupStart
+		}
 		cw := m.contentWidth()
 		spin := m.spinnerView()
-		for i := 0; i < len(m.blocks); {
+		for i := 0; i < replayEnd; {
 			if isInnerChainOrEnhanced(m.blocks[i].kind) {
 				j := i
-				for j < len(m.blocks) && isInnerChainOrEnhanced(m.blocks[j].kind) {
+				for j < replayEnd && isInnerChainOrEnhanced(m.blocks[j].kind) {
 					j++
 				}
 				summary := summarizeInnerChain(m.blocks[i:j], nil, false)
@@ -666,6 +681,9 @@ func (m *App) replayBlocks(ctx *termui.Context) {
 				ctx.Commit(rendered + m.commitSuffix(b.kind))
 			}
 			i++
+		}
+		if savedGroupStart >= 0 {
+			m.chainGroupStart = savedGroupStart
 		}
 		return
 	}
