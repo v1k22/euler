@@ -24,6 +24,8 @@ type Model struct {
 	Name                     string           `json:"display_name"`
 	Visibility               string           `json:"visibility"`
 	Context                  int64            `json:"context_window"`
+	MaxOutputTokens          int64            `json:"max_output_tokens,omitempty"`
+	InputModalities          []string         `json:"input_modalities,omitempty"`
 	DefaultReasoningLevel    string           `json:"default_reasoning_level,omitempty"`
 	SupportedReasoningLevels []ReasoningLevel `json:"supported_reasoning_levels,omitempty"`
 }

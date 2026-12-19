@@ -57,6 +57,8 @@ echo "list go files" | ./euler -p -
 | `--effort <lvl>` | `-e` | Override thinking effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `--prompt <text>` | `-p` | Run in headless mode without a TTY (pass `-` to read prompt from stdin). |
 | `--session <id>` | `-s` | Resume an existing saved session by exact ID or unambiguous prefix (works in both headless and TUI modes). |
+| `--list-models [filter]` | — | Print the model catalog table (`provider`, `model`, `context`, `max-out`, `thinking`, `images`) matching `pi --list-models`. |
+| `update --models` | — | Refresh `~/.euler/models.json` from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT). |
 
 ### Environment Variables
 
@@ -69,6 +71,7 @@ echo "list go files" | ./euler -p -
 | `EULER_MODEL` | No | `deepseek-flash` | Model ID to request (e.g., `deepseek-flash`, `deepseek-v4-pro`). Switchable at runtime via `/model`. |
 | `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
 | `EULER_AUTH_FILE` | No | `~/.euler/auth.json` | Optional path to override the `0600` JSON credential store written by `/login`. |
+| `EULER_MODELS_FILE` | No | `~/.euler/models.json` | Cached model catalog written by `euler update --models` and read by `euler --list-models` & startup. |
 | `EULER_CHATGPT_DIR` | No | `~/.euler/chatgpt` | Directory storing private `0700`/`0600` Sign-in-with-ChatGPT OAuth profile & rotated refresh tokens. |
 | `EULER_SESSIONS_DIR` | No | `~/.euler/sessions` | Directory where JSON session files are persisted. |
 | `EULER_SETTINGS_FILE` | No | `~/.euler/settings.json` | JSON file storing persistent `/settings` preferences, sticky `default_model`, and active `theme`. |
@@ -108,6 +111,7 @@ echo "list go files" | ./euler -p -
     │   └── config_test.go     # Unit tests for prompt/system.md and env override loading
     ├── llm/
     │   ├── types.go                 # Request/response, tool schema, reasoning/thought signatures, usage/cache, & SSE types
+    │   ├── catalog.go               # Local `~/.euler/models.json` catalog store & Pi-compatible `--list-models` table formatter
     │   ├── cost.go                  # Per-model USD pricing parser (live /models + fallbacks), tiered cost calculator, & `$0.000` formatter
     │   ├── provider.go              # Multi-provider registry (`deepseek`, `opencode-go`, `chatgpt`), dynamic OAuth hooks, & routing
     │   ├── client.go                # Multi-provider client, dynamic `GET /models` route cache, & protocol dispatcher
@@ -232,7 +236,7 @@ A single Euler session is an append-only **chain**:
 - If a turn errors or is cancelled mid-flight (`Esc`), the session chain rolls back to the last safe checkpoint (`safeLen` with no orphaned `tool_calls`) so subsequent prompts never hit orphaned `tool_calls` errors.
 
 ### Session Persistence
-- All Euler state lives under `~/.euler/` (`auth.json`, `chatgpt/`, `settings.json`, `sessions/`, `skills/`, `themes/`).
+- All Euler state lives under `~/.euler/` (`auth.json`, `chatgpt/`, `models.json`, `settings.json`, `sessions/`, `skills/`, `themes/`).
 - Sessions are persisted automatically after each completed turn (in both interactive TUI and headless `-p` mode) as atomic JSON files (`<YYYYMMDD-HHMMSS>-<8-hex>.json`, `0600`) under `~/.euler/sessions` (overridable via `EULER_SESSIONS_DIR`).
 - Empty sessions (no prompts sent) are not written to disk.
 - Each session file stores both the complete LLM `messages` history (preserving `reasoning_content`, `reasoning_signature`, `tool_calls`, and `thought_signature`) and the TUI `blocks` transcript plus metadata (`id`, `title`, timestamps, `model`, `thinking_effort`, `turn_count`, `work_dir`).

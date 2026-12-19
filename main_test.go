@@ -29,3 +29,27 @@ func TestParseCLI(t *testing.T) {
 		t.Fatalf("prompt = %q (set=%v)", opts.prompt, opts.promptSet)
 	}
 }
+
+func TestParseCLIUpdateAndListModels(t *testing.T) {
+	var errBuf bytes.Buffer
+
+	opts, err := parseCLI([]string{"update", "--models"}, &errBuf)
+	if err != nil || !opts.updateModels {
+		t.Fatalf("parseCLI update --models: opts=%+v err=%v", opts, err)
+	}
+
+	opts, err = parseCLI([]string{"--list-models"}, &errBuf)
+	if err != nil || !opts.listModels || opts.listModelsFilter != "" {
+		t.Fatalf("parseCLI --list-models: opts=%+v err=%v", opts, err)
+	}
+
+	opts, err = parseCLI([]string{"--list-models", "astra"}, &errBuf)
+	if err != nil || !opts.listModels || opts.listModelsFilter != "astra" {
+		t.Fatalf("parseCLI --list-models astra: opts=%+v err=%v", opts, err)
+	}
+
+	opts, err = parseCLI([]string{"--list-models=deepseek"}, &errBuf)
+	if err != nil || !opts.listModels || opts.listModelsFilter != "deepseek" {
+		t.Fatalf("parseCLI --list-models=deepseek: opts=%+v err=%v", opts, err)
+	}
+}

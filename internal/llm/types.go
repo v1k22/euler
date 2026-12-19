@@ -86,16 +86,19 @@ type ChatRequest struct {
 	StreamOptions   *StreamOptions  `json:"stream_options,omitempty"`
 }
 
-// ModelInfo describes an available model returned by GET /models.
+// ModelInfo describes an available model returned by GET /models or stored in ~/.euler/models.json.
 type ModelInfo struct {
-	ID            string          `json:"id"`
-	Provider      string          `json:"provider,omitempty"`
-	API           string          `json:"api,omitempty"`
-	BaseURL       string          `json:"base_url,omitempty"`
-	Name          string          `json:"name,omitempty"`
-	ContextWindow int             `json:"context_window,omitempty"`
-	Effort        *ModelEffortCfg `json:"effort,omitempty"`
-	Cost          *ModelCost      `json:"cost,omitempty"`
+	ID               string          `json:"id"`
+	Provider         string          `json:"provider,omitempty"`
+	API              string          `json:"api,omitempty"`
+	BaseURL          string          `json:"base_url,omitempty"`
+	Name             string          `json:"name,omitempty"`
+	ContextWindow    int             `json:"context_window,omitempty"`
+	MaxOutputTokens  int             `json:"max_output_tokens,omitempty"`
+	SupportsThinking bool            `json:"supports_thinking,omitempty"`
+	SupportsImages   bool            `json:"supports_images,omitempty"`
+	Effort           *ModelEffortCfg `json:"effort,omitempty"`
+	Cost             *ModelCost      `json:"cost,omitempty"`
 }
 
 // ModelEffortCfg lists supported reasoning effort levels for a model.

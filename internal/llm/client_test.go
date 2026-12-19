@@ -667,3 +667,60 @@ func TestChatGPTProviderDynamicTokenStoreFalseAndModels(t *testing.T) {
 		t.Fatalf("expected chatgpt effort max passed through natively, got %+v", reasoningCfg)
 	}
 }
+
+func TestModelCatalogSaveLoadAndFormatTable(t *testing.T) {
+	path := t.TempDir() + "/models.json"
+	models := []ModelInfo{
+		{
+			ID:               "deepseek-v4-pro",
+			Provider:         ProviderDeepSeek,
+			ContextWindow:    1048576,
+			MaxOutputTokens:  393216,
+			SupportsThinking: true,
+			SupportsImages:   false,
+		},
+		{
+			ID:               "chatgpt/gpt-6.3-astra",
+			Provider:         ProviderChatGPT,
+			ContextWindow:    272000,
+			SupportsThinking: true,
+			SupportsImages:   true,
+		},
+		{
+			ID:               "deepseek-flash",
+			Provider:         ProviderDeepSeek,
+			ContextWindow:    1048576,
+			MaxOutputTokens:  393216,
+			SupportsThinking: true,
+			SupportsImages:   true,
+		},
+	}
+
+	if err := SaveCatalog(path, models); err != nil {
+		t.Fatalf("SaveCatalog: %v", err)
+	}
+	loaded, err := LoadCatalog(path)
+	if err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	if len(loaded.Models) != 3 || loaded.Models[0].ID != "chatgpt/gpt-6.3-astra" || loaded.Models[1].ID != "deepseek-flash" || loaded.Models[2].ID != "deepseek-v4-pro" {
+		t.Fatalf("unexpected sorted catalog: %+v", loaded.Models)
+	}
+
+	table := FormatCatalogTable(loaded.Models, "")
+	for _, want := range []string{
+		"provider", "model", "context", "max-out", "thinking", "images",
+		"chatgpt", "gpt-6.3-astra", "272K", "-", "yes",
+		"deepseek", "deepseek-flash", "1M", "384K",
+		"deepseek-v4-pro", "no",
+	} {
+		if !strings.Contains(table, want) {
+			t.Fatalf("expected %q in catalog table:\n%s", want, table)
+		}
+	}
+
+	filtered := FormatCatalogTable(loaded.Models, "astra")
+	if !strings.Contains(filtered, "gpt-6.3-astra") || strings.Contains(filtered, "deepseek-flash") {
+		t.Fatalf("unexpected filtered catalog table:\n%s", filtered)
+	}
+}

@@ -58,6 +58,11 @@ export DEEPSEEK_API_KEY="sk-..."
 ./euler --model deepseek/deepseek-v4-pro --effort high
 ./euler -s <session-id-or-prefix>
 
+# Model catalog
+./euler update --models
+./euler --list-models
+./euler --list-models astra
+
 # Headless mode (final answer on stdout; session ID & tool trace on stderr)
 ./euler -p "summarize this repository"
 ./euler --model deepseek/deepseek-flash -p "run go test and report failures"
@@ -71,6 +76,8 @@ echo "list go files" | ./euler -p -
 | `--effort <lvl>` | `-e` | Override thinking effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `--prompt <text>` | `-p` | Run non-interactively (pass `-` to read prompt from `stdin`). |
 | `--session <id>` | `-s` | Resume a saved session by exact ID or unique prefix (TUI or headless). |
+| `--list-models [filter]` | — | Print the model catalog table (`provider`, `model`, `context`, `max-out`, `thinking`, `images`). |
+| `update --models` | — | Refresh `~/.euler/models.json` from all authenticated providers. |
 
 ## Slash Commands
 
@@ -100,6 +107,7 @@ echo "list go files" | ./euler -p -
 | `EULER_THINKING` | `high` | Default thinking effort (`off`..`max`). |
 | `EULER_AUTH_FILE` | `~/.euler/auth.json` | Override credential store path. |
 | `EULER_CHATGPT_DIR` | `~/.euler/chatgpt` | Override ChatGPT Plus/Pro OAuth profile directory (`0700`/`0600`). |
+| `EULER_MODELS_FILE` | `~/.euler/models.json` | Cached model catalog written by `euler update --models`. |
 | `EULER_SKILLS_DIR` | `~/.euler/skills` | Override primary global skills directory. |
 | `EULER_SESSIONS_DIR` | `~/.euler/sessions` | Session JSON directory. |
 | `EULER_SETTINGS_FILE` | `~/.euler/settings.json` | Persistent settings file (including sticky `default_model` and active `theme`). |

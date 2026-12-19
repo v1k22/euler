@@ -274,6 +274,16 @@ func (m *App) SetThemesDir(dir string) {
 	m.loadAndApplyTheme(m.userSettings.Theme)
 }
 
+// SetInitialModels seeds the TUI model picker from ~/.euler/models.json before
+// background live model discovery finishes.
+func (m *App) SetInitialModels(models []llm.ModelInfo) {
+	if len(models) == 0 {
+		return
+	}
+	m.models = ensureModelInList(append([]llm.ModelInfo(nil), models...), m.modelName)
+	m.syncModelContextWindow()
+}
+
 func (m *App) loadAndApplyTheme(name string) {
 	loaded, err := theme.Load(m.themesDir, name)
 	if err != nil {

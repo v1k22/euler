@@ -237,22 +237,28 @@ func (c *Client) SetThinkingEffort(level string) {
 func DefaultModels() []ModelInfo {
 	return []ModelInfo{
 		{
-			ID:            "deepseek-flash",
-			Provider:      ProviderDeepSeek,
-			API:           APIChatCompletions,
-			Name:          "DeepSeek-V4.1-Flash",
-			ContextWindow: 1048576,
+			ID:               "deepseek-flash",
+			Provider:         ProviderDeepSeek,
+			API:              APIChatCompletions,
+			Name:             "DeepSeek-V4.1-Flash",
+			ContextWindow:    1048576,
+			MaxOutputTokens:  393216,
+			SupportsThinking: true,
+			SupportsImages:   true,
 			Effort: &ModelEffortCfg{
 				SupportedLevels: []string{"low", "high", "max"},
 				DefaultLevel:    "high",
 			},
 		},
 		{
-			ID:            "deepseek-v4-pro",
-			Provider:      ProviderDeepSeek,
-			API:           APIChatCompletions,
-			Name:          "DeepSeek-V4-Pro",
-			ContextWindow: 1048576,
+			ID:               "deepseek-v4-pro",
+			Provider:         ProviderDeepSeek,
+			API:              APIChatCompletions,
+			Name:             "DeepSeek-V4-Pro",
+			ContextWindow:    1048576,
+			MaxOutputTokens:  393216,
+			SupportsThinking: true,
+			SupportsImages:   false,
 			Effort: &ModelEffortCfg{
 				SupportedLevels: []string{"low", "high", "max"},
 				DefaultLevel:    "high",
@@ -302,6 +308,12 @@ func (c *Client) resolveModelRoute(modelRef string, prov ProviderConfig, wireMod
 	}
 }
 
+// LoadCatalogModels seeds the client's cached per-model API routes and USD pricing
+// from a previously persisted ~/.euler/models.json catalog.
+func (c *Client) LoadCatalogModels(models []ModelInfo) {
+	c.recordModelRoutes(models)
+}
+
 func (c *Client) recordModelRoutes(models []ModelInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -336,14 +348,23 @@ func (c *Client) CalculateUsageCost(modelRef string, usage Usage) float64 {
 	return CalculateCost(c.ModelCost(modelRef), usage)
 }
 
-// ListModels fetches available chat models across all registered providers that have an API key.
-func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
+// ProviderModelsResult reports the fetched models (or error) for a single provider.
+type ProviderModelsResult struct {
+	ProviderID string
+	Models     []ModelInfo
+	Err        error
+}
+
+// ListModelsDetailed fetches available chat models across every authenticated provider,
+// returning both the merged slice and per-provider results for CLI reporting.
+func (c *Client) ListModelsDetailed(ctx context.Context) ([]ModelInfo, []ProviderModelsResult, error) {
 	c.mu.RLock()
 	order := append([]string(nil), c.providerOrder...)
 	c.mu.RUnlock()
 
 	var (
 		all      []ModelInfo
+		results  []ProviderModelsResult
 		firstErr error
 		anyOK    bool
 	)
@@ -352,6 +373,11 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 			continue
 		}
 		models, err := c.ListProviderModels(ctx, pid)
+		results = append(results, ProviderModelsResult{
+			ProviderID: pid,
+			Models:     models,
+			Err:        err,
+		})
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -363,11 +389,17 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	}
 	if !anyOK {
 		if firstErr != nil {
-			return nil, firstErr
+			return nil, results, firstErr
 		}
-		return nil, fmt.Errorf("no provider API key configured — run /login or set DEEPSEEK_API_KEY / OPENCODE_API_KEY")
+		return nil, results, fmt.Errorf("no provider credentials configured — run /login or set DEEPSEEK_API_KEY / OPENCODE_API_KEY")
 	}
-	return all, nil
+	return all, results, nil
+}
+
+// ListModels fetches available chat models across all registered providers that have valid credentials.
+func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
+	all, _, err := c.ListModelsDetailed(ctx)
+	return all, err
 }
 
 // ListProviderModels fetches available chat models from GET /models for one provider
@@ -433,14 +465,20 @@ func (c *Client) ListProviderModels(ctx context.Context, providerID string) ([]M
 func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]ModelInfo, error) {
 	var raw struct {
 		Data []struct {
-			ID            string          `json:"id"`
-			Name          string          `json:"name"`
-			Type          string          `json:"type"`
-			ContextWindow int             `json:"context_window"`
-			Effort        *ModelEffortCfg `json:"effort"`
-			Limit         *struct {
+			ID              string          `json:"id"`
+			Name            string          `json:"name"`
+			Type            string          `json:"type"`
+			ContextWindow   int             `json:"context_window"`
+			MaxOutputTokens int             `json:"max_output_tokens"`
+			InputModalities []string        `json:"input_modalities"`
+			Effort          *ModelEffortCfg `json:"effort"`
+			Limit           *struct {
 				Context int `json:"context"`
+				Output  int `json:"output"`
 			} `json:"limit"`
+			Modalities *struct {
+				Input []string `json:"input"`
+			} `json:"modalities"`
 			Capabilities *struct {
 				Reasoning *struct {
 					Supported bool     `json:"supported"`
@@ -498,11 +536,33 @@ func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]Model
 		if ctxWin == 0 && entry.Limit != nil && entry.Limit.Context > 0 {
 			ctxWin = entry.Limit.Context
 		}
+		maxOut := entry.MaxOutputTokens
+		if maxOut == 0 && entry.Limit != nil && entry.Limit.Output > 0 {
+			maxOut = entry.Limit.Output
+		}
 		effort := entry.Effort
 		if effort == nil && entry.Capabilities != nil && entry.Capabilities.Reasoning != nil && len(entry.Capabilities.Reasoning.Effort) > 0 {
 			effort = &ModelEffortCfg{
 				SupportedLevels: entry.Capabilities.Reasoning.Effort,
 				DefaultLevel:    "high",
+			}
+		}
+		supportsThinking := (effort != nil && len(effort.SupportedLevels) > 0) ||
+			(entry.Capabilities != nil && entry.Capabilities.Reasoning != nil && entry.Capabilities.Reasoning.Supported)
+
+		supportsImages := false
+		for _, mod := range entry.InputModalities {
+			if strings.Contains(strings.ToLower(mod), "image") {
+				supportsImages = true
+				break
+			}
+		}
+		if !supportsImages && entry.Modalities != nil {
+			for _, mod := range entry.Modalities.Input {
+				if strings.Contains(strings.ToLower(mod), "image") {
+					supportsImages = true
+					break
+				}
 			}
 		}
 
@@ -513,14 +573,17 @@ func parseModelsPayload(providerID, defaultBaseURL string, data []byte) ([]Model
 		}
 
 		models = append(models, ModelInfo{
-			ID:            modelID,
-			Provider:      providerID,
-			API:           chosenAPI,
-			BaseURL:       chosenBase,
-			Name:          entry.Name,
-			ContextWindow: ctxWin,
-			Effort:        effort,
-			Cost:          cost,
+			ID:               modelID,
+			Provider:         providerID,
+			API:              chosenAPI,
+			BaseURL:          chosenBase,
+			Name:             entry.Name,
+			ContextWindow:    ctxWin,
+			MaxOutputTokens:  maxOut,
+			SupportsThinking: supportsThinking,
+			SupportsImages:   supportsImages,
+			Effort:           effort,
+			Cost:             cost,
 		})
 	}
 	return models, nil

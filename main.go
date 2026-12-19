@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"euler/internal/agent"
 	"euler/internal/auth"
@@ -26,19 +27,52 @@ import (
 )
 
 type cliOptions struct {
-	model     string
-	effort    string
-	prompt    string
-	promptSet bool
-	sessionID string
+	model            string
+	effort           string
+	prompt           string
+	promptSet        bool
+	sessionID        string
+	listModels       bool
+	listModelsFilter string
+	updateModels     bool
 }
 
 func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
 	var opts cliOptions
+
+	// Support subcommand: `euler update --models` (or `euler update models`).
+	if len(args) > 0 && args[0] == "update" {
+		ufs := flag.NewFlagSet("euler update", flag.ContinueOnError)
+		ufs.SetOutput(stderr)
+		ufs.BoolVar(&opts.updateModels, "models", false, "Refresh the local model catalog (~/.euler/models.json) from all authenticated providers")
+		ufs.BoolVar(&opts.updateModels, "m", false, "Alias for --models")
+		ufs.Usage = func() {
+			fmt.Fprintln(stderr, "Usage: euler update --models")
+			fmt.Fprintln(stderr, "")
+			fmt.Fprintln(stderr, "Refreshes ~/.euler/models.json from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT).")
+			fmt.Fprintln(stderr, "")
+			fmt.Fprintln(stderr, "Flags:")
+			ufs.PrintDefaults()
+		}
+		if err := ufs.Parse(args[1:]); err != nil {
+			return cliOptions{}, err
+		}
+		for _, pos := range ufs.Args() {
+			if strings.EqualFold(strings.TrimSpace(pos), "models") {
+				opts.updateModels = true
+			}
+		}
+		if !opts.updateModels {
+			ufs.Usage()
+			return cliOptions{}, fmt.Errorf("missing target: run `euler update --models`")
+		}
+		return opts, nil
+	}
+
 	fs := flag.NewFlagSet("euler", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	fs.StringVar(&opts.model, "model", "", "Model ID (e.g. deepseek-flash or deepseek/deepseek-flash)")
+	fs.StringVar(&opts.model, "model", "", "Model ID (e.g. deepseek-flash, opencode-go/claude-haiku-5-5, chatgpt/gpt-6.3-astra)")
 	fs.StringVar(&opts.model, "m", "", "Alias for --model")
 	fs.StringVar(&opts.effort, "effort", "", "Thinking effort (off, low, medium, high, xhigh, max)")
 	fs.StringVar(&opts.effort, "e", "", "Alias for --effort")
@@ -46,14 +80,19 @@ func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.StringVar(&opts.prompt, "p", "", "Alias for --prompt")
 	fs.StringVar(&opts.sessionID, "session", "", "Resume an existing session by ID or unique prefix")
 	fs.StringVar(&opts.sessionID, "s", "", "Alias for --session")
+	fs.BoolVar(&opts.listModels, "list-models", false, "List available models from the catalog (optional search filter arg)")
 
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: euler [flags]")
+		fmt.Fprintln(stderr, "Usage: euler [flags] | euler update --models")
 		fmt.Fprintln(stderr, "")
 		fmt.Fprintln(stderr, "Interactive TUI:")
 		fmt.Fprintln(stderr, "  euler")
 		fmt.Fprintln(stderr, "  euler --model deepseek/deepseek-v4-pro")
 		fmt.Fprintln(stderr, "  euler -s <session-id>")
+		fmt.Fprintln(stderr, "")
+		fmt.Fprintln(stderr, "Model catalog:")
+		fmt.Fprintln(stderr, "  euler update --models")
+		fmt.Fprintln(stderr, "  euler --list-models [filter]")
 		fmt.Fprintln(stderr, "")
 		fmt.Fprintln(stderr, "Headless mode:")
 		fmt.Fprintln(stderr, "  euler -p \"summarize this repo\"")
@@ -64,7 +103,18 @@ func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(args); err != nil {
+	// Allow `--list-models=filter` alongside `--list-models [filter]`.
+	normalizedArgs := make([]string, 0, len(args))
+	for _, a := range args {
+		if strings.HasPrefix(a, "--list-models=") {
+			opts.listModels = true
+			opts.listModelsFilter = strings.TrimPrefix(a, "--list-models=")
+			continue
+		}
+		normalizedArgs = append(normalizedArgs, a)
+	}
+
+	if err := fs.Parse(normalizedArgs); err != nil {
 		return cliOptions{}, err
 	}
 
@@ -73,6 +123,10 @@ func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
 			opts.promptSet = true
 		}
 	})
+
+	if opts.listModels && opts.listModelsFilter == "" && fs.NArg() > 0 {
+		opts.listModelsFilter = strings.Join(fs.Args(), " ")
+	}
 
 	return opts, nil
 }
@@ -192,13 +246,23 @@ func main() {
 					if defLvl == "" {
 						defLvl = "high"
 					}
+					supportsImages := false
+					for _, mod := range m.InputModalities {
+						if strings.Contains(strings.ToLower(mod), "image") {
+							supportsImages = true
+							break
+						}
+					}
 					out = append(out, llm.ModelInfo{
-						ID:            llm.FormatModelRef(llm.ProviderChatGPT, m.Slug),
-						Provider:      llm.ProviderChatGPT,
-						API:           llm.APIOpenAIResponses,
-						BaseURL:       chatgpt.ResourceBaseURL,
-						Name:          name + " (ChatGPT)",
-						ContextWindow: int(m.Context),
+						ID:               llm.FormatModelRef(llm.ProviderChatGPT, m.Slug),
+						Provider:         llm.ProviderChatGPT,
+						API:              llm.APIOpenAIResponses,
+						BaseURL:          chatgpt.ResourceBaseURL,
+						Name:             name + " (ChatGPT)",
+						ContextWindow:    int(m.Context),
+						MaxOutputTokens:  int(m.MaxOutputTokens),
+						SupportsThinking: len(levels) > 0,
+						SupportsImages:   supportsImages,
 						Effort: &llm.ModelEffortCfg{
 							SupportedLevels: levels,
 							DefaultLevel:    defLvl,
@@ -209,6 +273,60 @@ func main() {
 			},
 		})
 	}
+	catalogPath, _ := llm.DefaultCatalogPath()
+	var cachedModels []llm.ModelInfo
+	if cat, catErr := llm.LoadCatalog(catalogPath); catErr == nil && len(cat.Models) > 0 {
+		cachedModels = cat.Models
+		client.LoadCatalogModels(cachedModels)
+	}
+
+	if opts.updateModels {
+		reqCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		models, results, err := client.ListModelsDetailed(reqCtx)
+		for _, r := range results {
+			if r.Err != nil {
+				fmt.Fprintf(os.Stderr, "euler: %s warning: %v\n", r.ProviderID, r.Err)
+			}
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "euler: update models failed: %v\n", err)
+			os.Exit(1)
+		}
+		if err := llm.SaveCatalog(catalogPath, models); err != nil {
+			fmt.Fprintf(os.Stderr, "euler: save model catalog failed: %v\n", err)
+			os.Exit(1)
+		}
+		var breakdown []string
+		for _, r := range results {
+			if r.Err == nil {
+				breakdown = append(breakdown, fmt.Sprintf("%s: %d", r.ProviderID, len(r.Models)))
+			}
+		}
+		fmt.Printf("Updated model catalog (%s): %d models (%s)\n", catalogPath, len(models), strings.Join(breakdown, ", "))
+		return
+	}
+
+	if opts.listModels {
+		models := cachedModels
+		if len(models) == 0 {
+			reqCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			live, _, err := client.ListModelsDetailed(reqCtx)
+			if err == nil && len(live) > 0 {
+				models = live
+				_ = llm.SaveCatalog(catalogPath, live)
+			} else {
+				models = llm.DefaultModels()
+				if client.HasProviderAPIKey(llm.ProviderOpenCodeGo) {
+					models = append(models, llm.DefaultOpenCodeGoModels()...)
+				}
+			}
+		}
+		fmt.Print(llm.FormatCatalogTable(models, opts.listModelsFilter))
+		return
+	}
+
 	ag := agent.New(client, systemPrompt)
 	ag.SetCompactPrompt(cfg.CompactPrompt)
 	ag.SetEnhancedPrompt(cfg.EnhancedPrompt)
@@ -265,6 +383,9 @@ func main() {
 	app.SetThemesDir(themesDir)
 	app.SetSettingsStore(settingsStore, userSettings)
 	app.SetAuthStore(authStore)
+	if len(cachedModels) > 0 {
+		app.SetInitialModels(cachedModels)
+	}
 	if chatgptProfile != nil {
 		app.SetChatGPTProfile(chatgptProfile)
 	}

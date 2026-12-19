@@ -365,3 +365,19 @@ This document records numbered architectural and technical design decisions for 
   - Add **ChatGPT (Plus / Pro)** to `/login` & `/logout` (`internal/tui/login_ui.go`) and wire it into `main.go` so authenticated `chatgpt/*` models work identically in interactive TUI and headless (`-p`) modes.
 - **Rationale:** Clean separation of OAuth lifecycle (`internal/chatgpt`) from multi-provider SSE streaming (`internal/llm/api_responses.go`), zero duplicated SSE/tool-loop code, strict OIDC/PKCE security, full SSH + local browser ergonomics, and 100% compatibility with headless `-p` and `/resume`.
 - **Revisit If:** We later expose multi-profile switching (`/login chatgpt <profile>`) inside the TUI.
+
+---
+
+## Decision 023: Local Model Catalog (`~/.euler/models.json`), `euler update --models`, & `euler --list-models`
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** As providers release new models, users want an explicit CLI command (`euler update --models`) to refresh Euler's local model catalog on demand, and a `pi --list-models`-compatible CLI table (`euler --list-models [filter]`) to inspect all available models, providers, context windows, max output limits, thinking support, and image support.
+- **Decision:**
+  - Add `internal/llm/catalog.go` persisting the refreshed catalog atomically (`0600`) to `~/.euler/models.json` (`EULER_MODELS_FILE` override), sorted by `(provider, model)`.
+  - Extend `ModelInfo` with `MaxOutputTokens`, `SupportsThinking`, and `SupportsImages` populated live from DeepSeek `/models`, OpenCode Go `/models`, and ChatGPT `/v1/models`.
+  - Add `euler update --models` to fetch live models across every authenticated provider, persist `~/.euler/models.json`, and print a concise per-provider count summary.
+  - Add `euler --list-models [filter]` to print Pi's exact 6-column table (`provider`, `model`, `context`, `max-out`, `thinking`, `images`) from `~/.euler/models.json` (auto-fetching once if the cache doesn't exist yet).
+  - Seed `Client` routes/pricing and TUI initial `/model` entries from `~/.euler/models.json` on startup so newly discovered models work immediately in both TUI and headless (`-p`) modes.
+- **Rationale:** Zero stale hardcoded model lists when providers add new models, instant offline `--list-models` & frame-0 TUI `/model` population, exact parity with `pi --list-models`, and unified storage under `~/.euler/`.
+- **Revisit If:** We later add automatic catalog TTL staleness notices.
