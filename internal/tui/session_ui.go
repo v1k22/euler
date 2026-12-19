@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"euler/internal/llm"
+	"euler/internal/projectctx"
 	"euler/internal/session"
 	"euler/internal/termui"
 	"euler/internal/tool"
@@ -241,6 +242,9 @@ func (m *App) handleNewCommand(ctx *termui.Context) {
 	m.cancelEnhancedTurn()
 	if m.bgMgr != nil {
 		_ = m.bgMgr.DrainUnnotifiedFinished()
+	}
+	if m.workDir != "" {
+		m.SetProjectContext(projectctx.Discover(m.workDir, projectctx.DefaultGlobalDir()))
 	}
 	if m.agent != nil {
 		m.agent.Reset()

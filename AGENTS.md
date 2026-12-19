@@ -148,6 +148,9 @@ echo "list go files" | ./euler -p -
     ├── skills/
     │   ├── skills.go          # Multi-harness SKILL.md discovery (~/.euler/skills + .agents/pi/claude/codex/opencode/antigravity), deduplication, & progressive-disclosure prompt formatter
     │   └── skills_test.go     # Unit tests for priority, symlink/name deduplication, YAML frontmatter, & prompt formatting
+    ├── projectctx/
+    │   ├── context.go         # Project/global instruction file discovery (EULER.md, AGENTS.override.md, AGENTS.md, CLAUDE.md) & <project_context> formatter
+    │   └── context_test.go    # Unit tests for filename precedence, ancestor ordering, symlink dedup, & formatting
     ├── headless/
     │   ├── runner.go          # Non-interactive (-p) runner: stdout answer, stderr trace/session ID, session save/resume
     │   └── runner_test.go     # Unit tests for headless runs, model prefix normalization, and -s resume
@@ -185,6 +188,12 @@ Stored in `prompt/system.md`, `prompt/compact.md`, and `prompt/enhanced.md` and 
 - `prompt/system.md` identifies the assistant as **Euler** and describes `bash` (including `background: true`).
 - `prompt/compact.md` holds Newton/Pi's structured checkpoint summarization prompt used during auto-compaction.
 - `prompt/enhanced.md` instructs the fast non-thinking background summarizer used by the `Enhanced` view to emit concise 1-line first-person status updates. Edit any prompt file directly without rebuilding.
+
+### Project Context (`internal/projectctx`)
+Euler automatically discovers global (`~/.euler/`) and project/ancestor instruction files (walking from outermost ancestor down to `cwd`) and injects them as `<project_context>` immediately after `prompt/system.md` (and before `<available_skills>`) in both interactive TUI and headless (`-p`) modes:
+- **Per-directory priority (first match wins):** `EULER.md` → `EULER.MD` → `AGENTS.override.md` → `AGENTS.md` → `AGENTS.MD` → `CLAUDE.md` → `CLAUDE.MD`.
+- Deduplicates by canonical real path (symlinks) and shadows the main repo's root instruction file when running inside a nested linked git worktree that has its own copy.
+- **KV-Cache-Safe Refresh Lifecycle:** Message `[0]` stays frozen during normal turns so the LLM KV prefix cache stays warm; `projectctx.Discover` re-reads fresh files from disk only on `/new` (`Agent.Reset()`) and right after compaction (`Agent.Compact()`), when the cache after index 0 resets anyway.
 
 ### Skills (`internal/skills`)
 Euler supports reusable `SKILL.md` skills (`agentskills.io` progressive-disclosure format) in both interactive TUI and headless (`-p`) modes:

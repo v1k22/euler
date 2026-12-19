@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -14,6 +15,7 @@ import (
 	"euler/internal/bgjob"
 	"euler/internal/chatgpt"
 	"euler/internal/llm"
+	"euler/internal/projectctx"
 	"euler/internal/session"
 	"euler/internal/settings"
 	"euler/internal/skills"
@@ -125,9 +127,11 @@ type App struct {
 	models            []llm.ModelInfo
 	catalogPath       string
 	catalogLoaded     bool
+	projectContext    []projectctx.File
 	skills            []skills.Skill
 	baseSystemPrompt  string
 	skillsDirOverride string
+	importSkillsFlag  atomic.Bool
 	mode              uiMode
 	loginStep         loginStep
 	loginIdx          int
@@ -262,6 +266,7 @@ func (m *App) fetchModelsAsync(ctx *termui.Context) {
 func (m *App) SetSettingsStore(store *settings.Store, current settings.Settings) {
 	m.settingsStore = store
 	m.userSettings = current
+	m.importSkillsFlag.Store(current.ImportSkills)
 	m.viewMode = settings.NormalizeViewMode(current.ViewMode)
 	if m.agent != nil {
 		m.agent.SetAutoCompact(current.AutoCompact, current.AutoCompactTokens)

@@ -205,3 +205,47 @@ func TestContextStatsBreakdown(t *testing.T) {
 		t.Fatalf("HardLimitTokens = %d, want %d", stats.HardLimitTokens, wantHardLimit)
 	}
 }
+
+func TestSystemPromptBuilderRefreshesOnCompactAndReset(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nKeep AGENTS.md fresh.\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	version := "v1"
+	buildCalls := 0
+	client := llm.NewClient(srv.URL, "k", "deepseek-flash", "high")
+	ag := New(client, "Base\n\n<project_context>\nv1\n</project_context>")
+	ag.SetSystemPromptBuilder(func() string {
+		buildCalls++
+		return "Base\n\n<project_context>\n" + version + "\n</project_context>"
+	})
+
+	// Normal turns must NOT touch history[0] or call the builder (preserves KV cache).
+	version = "v2"
+	ag.SetHistory([]llm.Message{
+		{Role: "system", Content: "Base\n\n<project_context>\nv1\n</project_context>"},
+		{Role: "user", Content: "edit AGENTS.md"},
+		{Role: "assistant", Content: "Updated to v2."},
+	})
+	if buildCalls != 0 || !strings.Contains(ag.History()[0].Content, "v1") {
+		t.Fatalf("expected frozen system prompt during normal turns, calls=%d sys=%q", buildCalls, ag.History()[0].Content)
+	}
+
+	// Compaction refreshes history[0] from the builder so post-compaction sees v2.
+	if _, err := ag.Compact(context.Background()); err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if buildCalls != 1 || !strings.Contains(ag.History()[0].Content, "v2") {
+		t.Fatalf("expected Compact to refresh system prompt to v2, calls=%d sys=%q", buildCalls, ag.History()[0].Content)
+	}
+
+	// Reset (/new) refreshes history[0] again so the new session sees v3.
+	version = "v3"
+	ag.Reset()
+	if buildCalls != 2 || !strings.Contains(ag.History()[0].Content, "v3") {
+		t.Fatalf("expected Reset to refresh system prompt to v3, calls=%d sys=%q", buildCalls, ag.History()[0].Content)
+	}
+}

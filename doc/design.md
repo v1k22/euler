@@ -396,3 +396,18 @@ This document records numbered architectural and technical design decisions for 
   - Reconcile `~/.euler/providers.json` over `~/.euler/models.json` at startup via `MergeCustomModels` so edits/additions/removals in `providers.json` take effect immediately on next launch without overwriting `providers.json`, and also skip redundant `/models` fetches when opening `/model` once the catalog is cached.
 - **Rationale:** Clean separation between user config (`providers.json`) and provider cache (`models.json`), zero-friction Pi schema compatibility, full support for local vLLM/Ollama quirks (auth-less endpoints, `chat_template_kwargs`, non-reasoning models), and seamless operation across TUI, `--list-models`, `update --models`, and headless `-p`.
 - **Revisit If:** We later add an interactive `/providers` editor inside the TUI.
+
+---
+
+## Decision 025: Project Context Discovery (`EULER.md` / `AGENTS.md` / `CLAUDE.md`) & Cache-Safe Refresh Lifecycle (`internal/projectctx`)
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** Projects store persistent repository instructions in `EULER.md`, `AGENTS.md`, or `CLAUDE.md`. Injecting them into message `[0]` (`system`) right after `prompt/system.md` keeps them prefix-cached across turns, while re-reading them on every turn would bust the KV cache whenever the file is edited mid-session. Conversely, never re-reading them after compaction risks carrying stale pre-edit instructions forward once the turns that edited the file have been compacted away.
+- **Decision:**
+  - Create `internal/projectctx` (`context.go`, `context_test.go`) to discover instruction files from `~/.euler/` and every ancestor directory walking up from `cwd` to `/` (ordered outermost → `cwd`), taking at most one file per directory in priority order (`EULER.md`, `EULER.MD`, `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`), deduplicated by symlink realpath with linked git-worktree shadowing.
+  - Format discovered files into `<project_context><project_instructions path="...">...</project_instructions></project_context>` placed immediately after `prompt/system.md` (before `<available_skills>`) in both interactive TUI and headless (`-p`) modes.
+  - Add a pure, thread-safe `Agent.SetSystemPromptBuilder(fn func() string)` hook invoked **only** at cache-reset boundaries: `Agent.Reset()` (`/new`) and `Agent.Compact()` (post-compaction). Normal turns leave `history[0]` untouched so KV prefix caching stays 100% intact.
+  - Display loaded context file indicator (`· AGENTS.md` or `· N context files`) in the TUI startup banner (`internal/tui/render_blocks.go`).
+- **Rationale:** Matches Pi's proven ancestor discovery and `<project_context>` structure while adding Euler's `EULER.md` precedence and solving the post-compaction staleness gap cleanly without ever invalidating mid-session KV caches.
+- **Revisit If:** We later add a `--no-context-files` CLI flag or an explicit `/reload` slash command.

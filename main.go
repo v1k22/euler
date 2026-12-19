@@ -18,6 +18,7 @@ import (
 	"euler/internal/config"
 	"euler/internal/headless"
 	"euler/internal/llm"
+	"euler/internal/projectctx"
 	"euler/internal/session"
 	"euler/internal/settings"
 	"euler/internal/skills"
@@ -197,8 +198,12 @@ func main() {
 	}
 
 	wd, _ := os.Getwd()
+	globalCtxDir := projectctx.DefaultGlobalDir()
+	projectFiles := projectctx.Discover(wd, globalCtxDir)
 	discoveredSkills := skills.DiscoverAll(wd, cfg.SkillsDir, userSettings.ImportSkills)
-	systemPrompt := cfg.SystemPrompt + skills.FormatForSystemPrompt(discoveredSkills)
+	systemPrompt := cfg.SystemPrompt +
+		projectctx.FormatForSystemPrompt(projectFiles) +
+		skills.FormatForSystemPrompt(discoveredSkills)
 
 	client := llm.NewClient(cfg.BaseURL, apiKey, activeModel, activeEffort)
 	client.RegisterProvider(llm.ProviderConfig{
@@ -348,6 +353,13 @@ func main() {
 	}
 
 	ag := agent.New(client, systemPrompt)
+	ag.SetSystemPromptBuilder(func() string {
+		freshCtx := projectctx.Discover(wd, globalCtxDir)
+		freshSkills := skills.DiscoverAll(wd, cfg.SkillsDir, userSettings.ImportSkills)
+		return cfg.SystemPrompt +
+			projectctx.FormatForSystemPrompt(freshCtx) +
+			skills.FormatForSystemPrompt(freshSkills)
+	})
 	for _, info := range initialModels {
 		if info.ID == activeModel && info.ContextWindow > 0 {
 			ag.SetContextWindow(info.ContextWindow)
@@ -419,6 +431,7 @@ func main() {
 	if chatgptProfile != nil {
 		app.SetChatGPTProfile(chatgptProfile)
 	}
+	app.SetProjectContext(projectFiles)
 	app.SetSkillsConfig(cfg.SystemPrompt, cfg.SkillsDir, discoveredSkills)
 	if strings.TrimSpace(opts.sessionID) != "" {
 		sess, err := store.Load(strings.TrimSpace(opts.sessionID))

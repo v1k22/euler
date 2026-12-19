@@ -300,9 +300,18 @@ func (a *Agent) Compact(ctx context.Context) (CompactionResult, error) {
 		return CompactionResult{}, errors.New("compaction failed: model returned empty summary")
 	}
 
+	// Refresh system prompt on compaction (cache after index 0 resets anyway, so
+	// re-reading EULER.md/AGENTS.md/CLAUDE.md here keeps post-compaction instructions fresh).
+	sysMsg := a.history[0]
+	if a.systemPromptBuilder != nil {
+		if fresh := a.refreshSystemPrompt(); fresh != "" {
+			sysMsg = llm.Message{Role: "system", Content: fresh}
+		}
+	}
+
 	// Rebuild session chain: [system, compaction summary user msg, ack assistant msg, ...kept].
 	rebuilt := make([]llm.Message, 0, 3+len(kept))
-	rebuilt = append(rebuilt, a.history[0])
+	rebuilt = append(rebuilt, sysMsg)
 	rebuilt = append(rebuilt,
 		llm.Message{
 			Role: "user",

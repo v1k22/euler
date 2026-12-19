@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -33,6 +34,13 @@ func (m *App) renderStartupBanner() string {
 		header = " " + styleHeaderTitle.Render("EULER")
 	}
 
+	ctxPart := ""
+	if len(m.projectContext) == 1 {
+		ctxPart = "  ·  " + filepath.Base(m.projectContext[0].Path)
+	} else if len(m.projectContext) > 1 {
+		ctxPart = fmt.Sprintf("  ·  %d context files", len(m.projectContext))
+	}
+
 	skillsPart := ""
 	if len(m.skills) == 1 {
 		skillsPart = "  ·  1 skill"
@@ -48,7 +56,7 @@ func (m *App) renderStartupBanner() string {
 
 	metaLine := styleHeaderMeta.Render(" "+m.modelName+"  ·  thinking: ") +
 		renderFooterEffortValue(m.thinkingEffort) +
-		styleHeaderMeta.Render("  ·  tool: bash"+skillsPart)
+		styleHeaderMeta.Render("  ·  tool: bash"+ctxPart+skillsPart)
 	hintLine := indentBlock(styleHeaderMeta.Width(cw).Render(hintText))
 
 	return strings.Join([]string{

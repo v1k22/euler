@@ -63,22 +63,23 @@ type TurnOptions struct {
 
 // Agent runs the Euler reasoning + bash tool loop and maintains the session chain.
 type Agent struct {
-	client             *llm.Client
-	tools              []llm.Tool
-	bgMgr              *bgjob.Manager
-	systemPrompt       string
-	compactPrompt      string
-	enhancedPrompt     string
-	autoCompactEnabled bool
-	autoCompactTokens  int
-	contextWindow      int
-	lastContextTokens  int
-	lastPromptTokens   int
-	lastCacheHitTokens int
-	hasExactUsage      bool
-	costMu             sync.Mutex
-	sessionCostUSD     float64
-	history            []llm.Message
+	client              *llm.Client
+	tools               []llm.Tool
+	bgMgr               *bgjob.Manager
+	systemPrompt        string
+	systemPromptBuilder func() string
+	compactPrompt       string
+	enhancedPrompt      string
+	autoCompactEnabled  bool
+	autoCompactTokens   int
+	contextWindow       int
+	lastContextTokens   int
+	lastPromptTokens    int
+	lastCacheHitTokens  int
+	hasExactUsage       bool
+	costMu              sync.Mutex
+	sessionCostUSD      float64
+	history             []llm.Message
 }
 
 // New creates a new Agent initialized with the given system prompt and the single bash tool.
@@ -112,9 +113,12 @@ func (a *Agent) History() []llm.Message {
 	return out
 }
 
-// Reset clears the session chain back to the system prompt and resets tracked token usage and cost,
-// preserving model, thinking effort, prompts, compaction policy, and background manager.
+// Reset clears the session chain back to the system prompt (re-reading fresh
+// project context when a systemPromptBuilder is configured) and resets tracked
+// token usage and cost, preserving model, thinking effort, prompts, compaction
+// policy, and background manager.
 func (a *Agent) Reset() {
+	a.refreshSystemPrompt()
 	a.SetHistory(nil)
 	a.SetSessionCostUSD(0)
 }
@@ -147,6 +151,23 @@ func (a *Agent) recordUsageCost(modelRef string, u llm.Usage) {
 	a.costMu.Lock()
 	a.sessionCostUSD += callCost
 	a.costMu.Unlock()
+}
+
+// SetSystemPromptBuilder registers a callback used to rebuild the system prompt
+// (e.g., re-reading EULER.md/AGENTS.md/CLAUDE.md and skills from disk) ONLY at
+// cache-reset boundaries: Reset() (/new) and post-compaction (Compact()).
+// Normal turns keep history[0] frozen so the LLM KV prefix cache stays warm.
+func (a *Agent) SetSystemPromptBuilder(fn func() string) {
+	a.systemPromptBuilder = fn
+}
+
+func (a *Agent) refreshSystemPrompt() string {
+	if a.systemPromptBuilder != nil {
+		if fresh := a.systemPromptBuilder(); fresh != "" {
+			a.systemPrompt = fresh
+		}
+	}
+	return a.systemPrompt
 }
 
 // SetSystemPrompt updates the agent's system prompt for new sessions (and immediately

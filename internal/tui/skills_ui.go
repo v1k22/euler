@@ -6,9 +6,16 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"euler/internal/projectctx"
 	"euler/internal/skills"
 	"euler/internal/termui"
 )
+
+// SetProjectContext records the project/global instruction files (EULER.md, AGENTS.md, CLAUDE.md)
+// injected into <project_context> so the banner and prompt rebuilds stay in sync.
+func (m *App) SetProjectContext(files []projectctx.File) {
+	m.projectContext = append([]projectctx.File(nil), files...)
+}
 
 // SetSkills registers the deduplicated skills discovered across Euler and other harnesses.
 func (m *App) SetSkills(list []skills.Skill) {
@@ -16,18 +23,35 @@ func (m *App) SetSkills(list []skills.Skill) {
 }
 
 // SetSkillsConfig binds the base system prompt, optional skills directory override,
-// and initial discovered skills so toggling /settings import-skills reloads live.
+// and initial discovered skills so toggling /settings import-skills reloads live
+// and /new + post-compaction rebuild <project_context> freshly from disk.
 func (m *App) SetSkillsConfig(baseSystemPrompt, skillsDirOverride string, list []skills.Skill) {
 	m.baseSystemPrompt = baseSystemPrompt
 	m.skillsDirOverride = skillsDirOverride
 	m.SetSkills(list)
+	if m.agent != nil && baseSystemPrompt != "" {
+		wd := m.workDir
+		globalDir := projectctx.DefaultGlobalDir()
+		m.agent.SetSystemPromptBuilder(func() string {
+			freshCtx := projectctx.Discover(wd, globalDir)
+			freshSkills := skills.DiscoverAll(wd, skillsDirOverride, m.importSkillsFlag.Load())
+			return baseSystemPrompt +
+				projectctx.FormatForSystemPrompt(freshCtx) +
+				skills.FormatForSystemPrompt(freshSkills)
+		})
+	}
 }
 
 func (m *App) reloadSkills() {
+	m.importSkillsFlag.Store(m.userSettings.ImportSkills)
 	discovered := skills.DiscoverAll(m.workDir, m.skillsDirOverride, m.userSettings.ImportSkills)
 	m.SetSkills(discovered)
 	if m.agent != nil && m.baseSystemPrompt != "" {
-		m.agent.SetSystemPrompt(m.baseSystemPrompt + skills.FormatForSystemPrompt(discovered))
+		m.agent.SetSystemPrompt(
+			m.baseSystemPrompt +
+				projectctx.FormatForSystemPrompt(m.projectContext) +
+				skills.FormatForSystemPrompt(discovered),
+		)
 	}
 }
 
