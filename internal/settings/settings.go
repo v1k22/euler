@@ -21,6 +21,7 @@ const (
 	MinEnhancedSteps     = 1
 	MaxEnhancedSteps     = 50
 	DefaultEnhancedModel = "deepseek-flash"
+	DefaultThemeName     = "default"
 )
 
 // Settings holds persisted user preferences configurable via /settings and /views.
@@ -54,9 +55,13 @@ type Settings struct {
 	// so subsequent new sessions reuse it until changed (resumed sessions keep their
 	// own saved model and do not overwrite DefaultModel).
 	DefaultModel string `json:"default_model,omitempty"`
+
+	// Theme selects the active TUI color theme name (built-in "default" / "batman",
+	// or any ~/.euler/themes/<name>.json file).
+	Theme string `json:"theme,omitempty"`
 }
 
-// Default returns Euler's default settings (auto-compact: true, 500K, view: default, enhanced: 5 steps / deepseek-flash, import-skills: false).
+// Default returns Euler's default settings (auto-compact: true, 500K, view: default, enhanced: 5 steps / deepseek-flash, import-skills: false, theme: default).
 func Default() Settings {
 	return Settings{
 		AutoCompact:       true,
@@ -65,6 +70,7 @@ func Default() Settings {
 		EnhancedSteps:     DefaultEnhancedSteps,
 		EnhancedModel:     DefaultEnhancedModel,
 		ImportSkills:      false,
+		Theme:             DefaultThemeName,
 	}
 }
 
@@ -157,6 +163,7 @@ func (s *Store) Load() (Settings, error) {
 		EnhancedModel     *string `json:"enhanced_model"`
 		ImportSkills      *bool   `json:"import_skills"`
 		DefaultModel      *string `json:"default_model"`
+		Theme             *string `json:"theme"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfg, fmt.Errorf("decode settings: %w", err)
@@ -192,6 +199,9 @@ func (s *Store) Load() (Settings, error) {
 	if raw.DefaultModel != nil {
 		cfg.DefaultModel = strings.TrimSpace(*raw.DefaultModel)
 	}
+	if raw.Theme != nil && strings.TrimSpace(*raw.Theme) != "" {
+		cfg.Theme = strings.ToLower(strings.TrimSpace(*raw.Theme))
+	}
 	return cfg, nil
 }
 
@@ -206,6 +216,10 @@ func (s *Store) Save(cfg Settings) error {
 		cfg.EnhancedModel = DefaultEnhancedModel
 	}
 	cfg.DefaultModel = strings.TrimSpace(cfg.DefaultModel)
+	cfg.Theme = strings.ToLower(strings.TrimSpace(cfg.Theme))
+	if cfg.Theme == "" {
+		cfg.Theme = DefaultThemeName
+	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create settings dir: %w", err)

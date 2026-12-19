@@ -20,6 +20,7 @@ import (
 	"euler/internal/settings"
 	"euler/internal/skills"
 	"euler/internal/termui"
+	"euler/internal/theme"
 	"euler/internal/tui"
 )
 
@@ -200,7 +201,13 @@ func main() {
 		return
 	}
 
+	themesDir, err := theme.DefaultDir()
+	if err == nil {
+		_ = theme.EnsureBuiltinFiles(themesDir)
+	}
+
 	app := tui.New(ag, store, activeModel, activeEffort)
+	app.SetThemesDir(themesDir)
 	app.SetSettingsStore(settingsStore, userSettings)
 	app.SetAuthStore(authStore)
 	app.SetSkillsConfig(cfg.SystemPrompt, cfg.SkillsDir, discoveredSkills)

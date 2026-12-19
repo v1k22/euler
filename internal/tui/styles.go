@@ -1,164 +1,229 @@
 package tui
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"github.com/charmbracelet/lipgloss"
+
+	"euler/internal/theme"
+)
 
 var (
-	// Primary blue for user prompts (both in input bar and transcript).
-	colorUserBlue = lipgloss.AdaptiveColor{Light: "#1D4ED8", Dark: "#60A5FA"}
-	colorBarFocus = lipgloss.AdaptiveColor{Light: "#2563EB", Dark: "#3B82F6"}
-	colorBarDim   = lipgloss.AdaptiveColor{Light: "#9CA3AF", Dark: "#4B5563"}
-	colorMuted    = lipgloss.AdaptiveColor{Light: "#6B7280", Dark: "#9CA3AF"}
-	colorSubtle   = lipgloss.AdaptiveColor{Light: "#9CA3AF", Dark: "#6B7280"}
-	colorTool     = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
-	colorSuccess  = lipgloss.AdaptiveColor{Light: "#047857", Dark: "#34D399"}
-	colorError    = lipgloss.AdaptiveColor{Light: "#B91C1C", Dark: "#F87171"}
-	colorAnswer   = lipgloss.AdaptiveColor{Light: "#111827", Dark: "#F3F4F6"}
+	colorUserBlue     lipgloss.TerminalColor
+	colorAccent       lipgloss.TerminalColor
+	colorBarFocus     lipgloss.TerminalColor
+	colorBarDim       lipgloss.TerminalColor
+	colorMuted        lipgloss.TerminalColor
+	colorSubtle       lipgloss.TerminalColor
+	colorTool         lipgloss.TerminalColor
+	colorSuccess      lipgloss.TerminalColor
+	colorAnswerHeader lipgloss.TerminalColor
+	colorError        lipgloss.TerminalColor
+	colorAnswer       lipgloss.TerminalColor
+	colorEnhancedStar lipgloss.TerminalColor
+
+	styleHeaderTitle          lipgloss.Style
+	styleHeaderMeta           lipgloss.Style
+	styleBarActive            lipgloss.Style
+	styleBarInactive          lipgloss.Style
+	styleBgJobID              lipgloss.Style
+	styleEnhancedStar         lipgloss.Style
+	styleTurnDivider          lipgloss.Style
+	styleUserPrefix           lipgloss.Style
+	styleUserText             lipgloss.Style
+	styleThinkingHeader       lipgloss.Style
+	styleThinkingBody         lipgloss.Style
+	styleToolHeader           lipgloss.Style
+	styleToolCommand          lipgloss.Style
+	styleToolOutput           lipgloss.Style
+	styleToolOK               lipgloss.Style
+	styleToolFail             lipgloss.Style
+	styleAnswerHeader         lipgloss.Style
+	styleAnswerBody           lipgloss.Style
+	styleErrorBlock           lipgloss.Style
+	styleFooter               lipgloss.Style
+	styleSpinner              lipgloss.Style
+	styleSystemNotice         lipgloss.Style
+	stylePickerBox            lipgloss.Style
+	stylePickerTitle          lipgloss.Style
+	stylePickerSelected       lipgloss.Style
+	stylePickerActiveBadge    lipgloss.Style
+	styleEffortSelected       lipgloss.Style
+	styleSliderFilled         lipgloss.Style
+	styleSliderThumb          lipgloss.Style
+	styleSliderEmpty          lipgloss.Style
+	styleSliderArrowActive    lipgloss.Style
+	styleSliderArrowDim       lipgloss.Style
+	styleSliderFilledHighCost lipgloss.Style
+	styleSliderThumbHighCost  lipgloss.Style
+	styleSliderArrowHighCost  lipgloss.Style
+	styleSliderLabelHighCost  lipgloss.Style
+	styleKeyHint              lipgloss.Style
+	wordmarkRowStyles         []lipgloss.Style
+)
+
+func init() {
+	applyThemeStyles(theme.DefaultTheme())
+}
+
+// applyThemeStyles rebuilds every TUI lipgloss style from the given theme.
+func applyThemeStyles(t theme.Theme) {
+	t = theme.MergeWithDefault(t)
+	mode := theme.NormalizeMode(t.Mode)
+
+	colorUserBlue = t.User.TerminalColor(mode)
+	colorAccent = t.Accent.TerminalColor(mode)
+	colorBarFocus = t.BarActive.TerminalColor(mode)
+	colorBarDim = t.BarInactive.TerminalColor(mode)
+	colorMuted = t.Muted.TerminalColor(mode)
+	colorSubtle = t.Subtle.TerminalColor(mode)
+	colorTool = t.Tool.TerminalColor(mode)
+	colorSuccess = t.Success.TerminalColor(mode)
+	colorAnswerHeader = t.AnswerHeader.TerminalColor(mode)
+	colorError = t.Error.TerminalColor(mode)
+	colorAnswer = t.Answer.TerminalColor(mode)
+	colorEnhancedStar = t.EnhancedStar.TerminalColor(mode)
 
 	styleHeaderTitle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorUserBlue)
+		Bold(true).
+		Foreground(colorAccent)
 
 	styleHeaderMeta = lipgloss.NewStyle().
-			Foreground(colorMuted)
+		Foreground(colorMuted)
 
 	styleBarActive = lipgloss.NewStyle().
-			Foreground(colorBarFocus)
+		Foreground(colorBarFocus)
 
 	styleBarInactive = lipgloss.NewStyle().
-				Foreground(colorBarDim)
+		Foreground(colorBarDim)
 
 	styleBgJobID = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorTool)
+		Bold(true).
+		Foreground(colorTool)
 
 	styleEnhancedStar = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#A78BFA"})
+		Bold(true).
+		Foreground(colorEnhancedStar)
 
 	styleTurnDivider = lipgloss.NewStyle().
-				Foreground(colorBarDim)
+		Foreground(colorBarDim)
 
 	styleUserPrefix = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorUserBlue)
+		Bold(true).
+		Foreground(colorAccent)
 
 	styleUserText = lipgloss.NewStyle().
-			Foreground(colorUserBlue)
+		Foreground(colorUserBlue)
 
 	styleThinkingHeader = lipgloss.NewStyle().
-				Italic(true).
-				Foreground(colorMuted)
+		Italic(true).
+		Foreground(colorMuted)
 
 	styleThinkingBody = lipgloss.NewStyle().
-				Italic(true).
-				Foreground(colorSubtle).
-				Border(lipgloss.Border{Left: "│"}, false, false, false, true).
-				BorderForeground(colorBarDim).
-				PaddingLeft(1)
+		Italic(true).
+		Foreground(colorSubtle).
+		Border(lipgloss.Border{Left: "│"}, false, false, false, true).
+		BorderForeground(colorBarDim).
+		PaddingLeft(1)
 
 	styleToolHeader = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorTool)
+		Bold(true).
+		Foreground(colorTool)
 
 	styleToolCommand = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorAnswer)
+		Bold(true).
+		Foreground(colorAnswer)
 
 	styleToolOutput = lipgloss.NewStyle().
-			Foreground(colorMuted).
-			Border(lipgloss.Border{Left: "│"}, false, false, false, true).
-			BorderForeground(colorTool).
-			PaddingLeft(1)
+		Foreground(colorMuted).
+		Border(lipgloss.Border{Left: "│"}, false, false, false, true).
+		BorderForeground(colorTool).
+		PaddingLeft(1)
 
 	styleToolOK = lipgloss.NewStyle().
-			Foreground(colorSuccess)
+		Foreground(colorSuccess)
 
 	styleToolFail = lipgloss.NewStyle().
-			Foreground(colorError)
+		Foreground(colorError)
 
 	styleAnswerHeader = lipgloss.NewStyle().
-				Bold(true).
-				Underline(true).
-				Foreground(colorSuccess)
+		Bold(true).
+		Underline(true).
+		Foreground(colorAnswerHeader)
 
 	styleAnswerBody = lipgloss.NewStyle().
-			Foreground(colorAnswer)
+		Foreground(colorAnswer)
 
 	styleErrorBlock = lipgloss.NewStyle().
-			Foreground(colorError).
-			Bold(true)
+		Foreground(colorError).
+		Bold(true)
 
 	styleFooter = lipgloss.NewStyle().
-			Foreground(colorMuted)
+		Foreground(colorMuted)
 
 	styleSpinner = lipgloss.NewStyle().
-			Foreground(colorUserBlue)
+		Foreground(colorAccent)
 
 	styleSystemNotice = lipgloss.NewStyle().
-				Foreground(colorMuted).
-				Italic(true)
+		Foreground(colorMuted).
+		Italic(true)
 
 	stylePickerBox = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorBarFocus).
-			Padding(0, 1)
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(colorBarFocus).
+		Padding(0, 1)
 
 	stylePickerTitle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorUserBlue)
+		Bold(true).
+		Foreground(colorAccent)
 
 	stylePickerSelected = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorUserBlue)
+		Bold(true).
+		Foreground(colorAccent)
 
 	stylePickerActiveBadge = lipgloss.NewStyle().
-				Foreground(colorSuccess)
+		Foreground(colorSuccess)
 
 	styleEffortSelected = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorUserBlue)
+		Bold(true).
+		Foreground(colorAccent)
 
 	styleSliderFilled = lipgloss.NewStyle().
-				Foreground(colorUserBlue)
+		Foreground(colorAccent)
 
 	styleSliderThumb = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorUserBlue)
+		Bold(true).
+		Foreground(colorAccent)
 
 	styleSliderEmpty = lipgloss.NewStyle().
-				Foreground(colorBarDim)
+		Foreground(colorBarDim)
 
 	styleSliderArrowActive = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorUserBlue)
+		Bold(true).
+		Foreground(colorAccent)
 
 	styleSliderArrowDim = lipgloss.NewStyle().
-				Foreground(colorBarDim)
+		Foreground(colorBarDim)
 
 	styleSliderFilledHighCost = lipgloss.NewStyle().
-					Foreground(colorError)
+		Foreground(colorError)
 
 	styleSliderThumbHighCost = lipgloss.NewStyle().
-					Bold(true).
-					Foreground(colorError)
+		Bold(true).
+		Foreground(colorError)
 
 	styleSliderArrowHighCost = lipgloss.NewStyle().
-					Bold(true).
-					Foreground(colorError)
+		Bold(true).
+		Foreground(colorError)
 
 	styleSliderLabelHighCost = lipgloss.NewStyle().
-					Bold(true).
-					Foreground(colorError)
+		Bold(true).
+		Foreground(colorError)
 
 	styleKeyHint = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorAnswer)
+		Bold(true).
+		Foreground(colorAnswer)
 
-	wordmarkRowStyles = []lipgloss.Style{
-		lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#2563EB", Dark: "#93C5FD"}),
-		lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#2563EB", Dark: "#60A5FA"}),
-		lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1D4ED8", Dark: "#60A5FA"}),
-		lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1D4ED8", Dark: "#3B82F6"}),
-		lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1E40AF", Dark: "#3B82F6"}),
+	wordmarkRowStyles = make([]lipgloss.Style, len(t.Wordmark))
+	for i, c := range t.Wordmark {
+		wordmarkRowStyles[i] = lipgloss.NewStyle().Foreground(c.TerminalColor(mode))
 	}
-)
+}

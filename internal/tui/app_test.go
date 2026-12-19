@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"euler/internal/settings"
 	"euler/internal/skills"
 	"euler/internal/termui"
+	"euler/internal/theme"
 )
 
 func typeText(app *App, ctx *termui.Context, s string) {
@@ -1666,5 +1668,75 @@ func TestTerminalWidthResizeReflowsSessionTranscript(t *testing.T) {
 	}
 	if narrowLines == 0 {
 		t.Fatalf("expected re-rendered answer content in narrow output:\n%s", narrowCommitted)
+	}
+}
+
+func TestSettingsThemesListAndBatmanSwitch(t *testing.T) {
+	t.Cleanup(func() {
+		applyThemeStyles(theme.DefaultTheme())
+	})
+
+	dir := t.TempDir()
+	themesDir := filepath.Join(dir, "themes")
+	if err := theme.EnsureBuiltinFiles(themesDir); err != nil {
+		t.Fatalf("EnsureBuiltinFiles: %v", err)
+	}
+	// Add a custom JSON theme in ~/.euler/themes/.
+	if err := os.WriteFile(filepath.Join(themesDir, "noir-gold.json"), []byte(`{"description":"Custom noir gold","mode":"dark","accent":"#FFD700"}`), 0o600); err != nil {
+		t.Fatalf("write custom theme: %v", err)
+	}
+	settingsStore, err := settings.NewStore(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	ag := agent.New(llm.NewClient("http://localhost", "k", "deepseek-flash", "high"), "You are Euler.")
+	app := New(ag, nil, "deepseek-flash", "high")
+	app.SetThemesDir(themesDir)
+	app.SetSettingsStore(settingsStore, settings.Default())
+	ctx := termui.NewTestContext(100, 28)
+	app.Init(ctx)
+	_ = ctx.DrainCommitted()
+	_ = ctx.TakeResetScreen()
+
+	// 1. Open /settings, navigate to "themes", press Enter to open the themes list.
+	app.input.SetValue("/settings")
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modeSettingsPicker || app.settingsStep != settingsStepMain {
+		t.Fatalf("expected settings main menu, got mode=%v step=%v", app.mode, app.settingsStep)
+	}
+	for i, item := range settingItems {
+		if item.key == settingThemesKey {
+			app.settingsIdx = i
+			break
+		}
+	}
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modeSettingsPicker || app.settingsStep != settingsStepThemes {
+		t.Fatalf("expected Enter on themes to open themes list, got mode=%v step=%v", app.mode, app.settingsStep)
+	}
+
+	listView := xansi.Strip(app.View())
+	for _, want := range []string{"Themes", "default", "batman", "noir-gold"} {
+		if !strings.Contains(listView, want) {
+			t.Fatalf("expected %q in themes list view:\n%s", want, listView)
+		}
+	}
+
+	// 2. Move down to "batman" and press Enter -> applies Batman theme, saves to settings.json, and re-renders screen.
+	app.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
+	app.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if app.mode != modePrompt || app.activeTheme.Name != "batman" {
+		t.Fatalf("expected batman theme active in prompt mode, got mode=%v theme=%q", app.mode, app.activeTheme.Name)
+	}
+	if !ctx.TakeResetScreen() {
+		t.Fatal("expected switching theme to trigger ResetScreen() for immediate transcript re-render")
+	}
+	saved, err := settingsStore.Load()
+	if err != nil || saved.Theme != "batman" {
+		t.Fatalf("expected theme=batman persisted in settings.json, got %+v err=%v", saved, err)
+	}
+	if app.activeTheme.Accent.Dark != "#FACC15" {
+		t.Fatalf("expected batman yellow highlight #FACC15, got %+v", app.activeTheme.Accent)
 	}
 }

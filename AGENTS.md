@@ -70,7 +70,8 @@ echo "list go files" | ./euler -p -
 | `EULER_THINKING` | No | `high` | Default reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`). Switchable at runtime via `/effort` or `/model`. |
 | `EULER_AUTH_FILE` | No | `~/.euler/auth.json` | Optional path to override the `0600` JSON credential store written by `/login`. |
 | `EULER_SESSIONS_DIR` | No | `~/.euler/sessions` | Directory where JSON session files are persisted. |
-| `EULER_SETTINGS_FILE` | No | `~/.euler/settings.json` | JSON file storing persistent `/settings` preferences and sticky `default_model`. |
+| `EULER_SETTINGS_FILE` | No | `~/.euler/settings.json` | JSON file storing persistent `/settings` preferences, sticky `default_model`, and active `theme`. |
+| `EULER_THEMES_DIR` | No | `~/.euler/themes` | Directory storing editable JSON color themes (`default.json`, `batman.json`, plus any custom `*.json`). |
 | `EULER_SKILLS_DIR` | No | `~/.euler/skills` | Optional path to override Euler's primary global skills directory. |
 | `EULER_SYSTEM_PROMPT_FILE` | No | `prompt/system.md` | Optional path to override the system prompt file (checked in CWD, then next to the `euler` binary). |
 | `EULER_COMPACT_PROMPT_FILE` | No | `prompt/compact.md` | Optional path to override the auto-compaction prompt file (checked in CWD, then next to the `euler` binary). |
@@ -124,8 +125,11 @@ echo "list go files" | ./euler -p -
     │   ├── store.go           # Atomic JSON-per-session persistence (save, load, prefix match, list)
     │   └── store_test.go      # Unit tests for session store persistence and sorting
     ├── settings/
-    │   ├── settings.go        # Atomic JSON user settings in ~/.euler/settings.json (`default_model`, `auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`, `import-skills`)
+    │   ├── settings.go        # Atomic JSON user settings in ~/.euler/settings.json (`default_model`, `theme`, `auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`, `import-skills`)
     │   └── settings_test.go   # Unit tests for settings defaults, save/load, view mode, enhanced settings, and parsing
+    ├── theme/
+    │   ├── theme.go           # Editable ~/.euler/themes/*.json loader, adaptive/fixed ColorSpec, & built-ins (`default`, `batman`)
+    │   └── theme_test.go      # Unit tests for ColorSpec JSON, built-in seeding, partial custom overrides, & theme listing
     ├── skills/
     │   ├── skills.go          # Multi-harness SKILL.md discovery (~/.euler/skills + .agents/pi/claude/codex/opencode/antigravity), deduplication, & progressive-disclosure prompt formatter
     │   └── skills_test.go     # Unit tests for priority, symlink/name deduplication, YAML frontmatter, & prompt formatting
@@ -140,8 +144,8 @@ echo "list go files" | ./euler -p -
     │   ├── app.go             # Raw-mode TTY event loop (SIGWINCH, tick timer, coalesced async events)
     │   └── *_test.go          # Unit tests for key decoding, text input, and differential renderer
     └── tui/
-        ├── styles.go          # Lipgloss adaptive color palette & block styles
-        ├── markdown.go        # Cached Glamour Markdown renderer (compact theme + blue inline code + live fence closing)
+        ├── styles.go          # Theme-driven Lipgloss adaptive/custom color palette & block styles
+        ├── markdown.go        # Theme-aware cached Glamour Markdown renderer (compact theme + inline code + live fence closing)
         ├── render_blocks.go   # Transcript block formatting for live preview and scrollback commit
         ├── commands.go        # Unified slash-command registry, alias matching, and live auto-suggest list
         ├── login_ui.go        # Bottom borderless /login & /logout flow (provider selector + masked API key + live verify)
@@ -152,7 +156,7 @@ echo "list go files" | ./euler -p -
         ├── enhanced_ui.go     # Enhanced view background batch dispatcher, ordered ✦ flush, and final-answer queueing
         ├── skills_ui.go       # /skills list & explicit /skills <name> [task] invocation
         ├── context_ui.go      # /context occupied vs total progress bar, KV cache hit rate, & token breakdown
-        ├── settings_picker.go # Bottom extensible /settings panel (`auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`, `import-skills`)
+        ├── settings_picker.go # Bottom extensible /settings panel (`auto-compact`, `auto-compaction-context`, `enhanced-steps`, `enhanced-model`, `import-skills`, `themes` sub-list)
         ├── session_ui.go      # Session auto-save, bottom borderless /resume picker, and scrollback restoration
         ├── app.go             # Euler TUI controller (uiMode state machine, live streaming + scrollback commits)
         └── app_test.go        # View, scrollback commit, /model, /effort, /views, /resume, /q, auto-suggest, and Markdown tests
@@ -220,7 +224,7 @@ A single Euler session is an append-only **chain**:
 - If a turn errors or is cancelled mid-flight (`Esc`), the session chain rolls back to the last safe checkpoint (`safeLen` with no orphaned `tool_calls`) so subsequent prompts never hit orphaned `tool_calls` errors.
 
 ### Session Persistence
-- All Euler state lives under `~/.euler/` (`auth.json`, `settings.json`, `sessions/`, `skills/`).
+- All Euler state lives under `~/.euler/` (`auth.json`, `settings.json`, `sessions/`, `skills/`, `themes/`).
 - Sessions are persisted automatically after each completed turn (in both interactive TUI and headless `-p` mode) as atomic JSON files (`<YYYYMMDD-HHMMSS>-<8-hex>.json`, `0600`) under `~/.euler/sessions` (overridable via `EULER_SESSIONS_DIR`).
 - Empty sessions (no prompts sent) are not written to disk.
 - Each session file stores both the complete LLM `messages` history (preserving `reasoning_content`, `reasoning_signature`, `tool_calls`, and `thought_signature`) and the TUI `blocks` transcript plus metadata (`id`, `title`, timestamps, `model`, `thinking_effort`, `turn_count`, `work_dir`).
@@ -254,8 +258,8 @@ Built on Euler's custom inline differential engine (`internal/termui`) with `lip
   - `/views <mode>` (or `/view <mode>`): Shorthand to switch inner-chain display view directly.
   - `/skills` (alias `/skill`): Lists all deduplicated skills loaded from `~/.euler/skills` and other harnesses with their origin badge; `/skills <name> [task]` explicitly loads and runs a skill.
   - `/context`: Prints current context occupancy vs total model context window (color-coded progress bar, `%`, used/total/free tokens, DeepSeek KV cache hit rate, per-category breakdown across system/summary/user/thinking/assistant/tools, and active compaction thresholds including the dynamic `>95%` hard limit).
-  - `/settings`: Opens an extensible bottom borderless settings menu directly below the bottom horizontal bar (`↑`/`↓` option, `←`/`→` or `Tab` value, `Enter` save, `Esc` cancel). Currently includes `auto-compact` (`true`/`false`, default `true`), `auto-compaction-context` (`500K` default; presets `100K`, `200K`, `300K`, `500K`, `750K`, `900K`), `enhanced-steps` (`5` default; presets `3`, `5`, `8`, `10`, `15`), `enhanced-model` (`deepseek-flash` default; cycles available models), and `import-skills` (`true`/`false`, default `false` = `~/.euler/skills` only).
-  - `/settings <option> <value>`: Shorthands for `auto-compact <true|false>`, `auto-compaction-context <value>`, `enhanced-steps <1..50>`, `enhanced-model <model-id>`, and `import-skills <true|false>`.
+  - `/settings`: Opens an extensible bottom borderless settings menu directly below the bottom horizontal bar (`↑`/`↓` option, `←`/`→` or `Tab` value, `Enter` save or open sub-list, `Esc` cancel). Currently includes `auto-compact` (`true`/`false`, default `true`), `auto-compaction-context` (`500K` default; presets `100K`, `200K`, `300K`, `500K`, `750K`, `900K`), `enhanced-steps` (`5` default; presets `3`, `5`, `8`, `10`, `15`), `enhanced-model` (`deepseek-flash` default; cycles available models), `import-skills` (`true`/`false`, default `false` = `~/.euler/skills` only), and `themes` (opens a bottom list of built-in `default`, `batman`, and custom `~/.euler/themes/*.json` themes with color swatches, immediately re-rendering the session in place).
+  - `/settings <option> <value>`: Shorthands for `auto-compact <true|false>`, `auto-compaction-context <value>`, `enhanced-steps <1..50>`, `enhanced-model <model-id>`, `import-skills <true|false>`, and `themes [name]`.
   - `/new`: Saves the current session (if non-empty), resets the agent chain and transcript, clears screen/scrollback, and prints Euler's startup wordmark for a fresh session while preserving active model, thinking effort, view mode, and settings.
   - `/resume`: Opens a bottom borderless session picker (`↑`/`↓` or `j`/`k` to browse saved sessions sorted newest-first, `Enter` to resume and flush restored transcript to native scrollback, `Esc` to cancel).
   - `/resume <id-prefix>`: Shorthand to resume a saved session directly by ID or unambiguous prefix.

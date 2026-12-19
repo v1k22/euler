@@ -29,6 +29,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 	cfg.EnhancedModel = "deepseek-v4-pro"
 	cfg.ImportSkills = true
 	cfg.DefaultModel = "opencode-go/claude-haiku-5-5"
+	cfg.Theme = "batman"
 	if err := store.Save(cfg); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -38,7 +39,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 	}
 	if reloaded.AutoCompact || reloaded.AutoCompactTokens != 300_000 || reloaded.ViewMode != "expanded" ||
 		reloaded.EnhancedSteps != 3 || reloaded.EnhancedModel != "deepseek-v4-pro" || !reloaded.ImportSkills ||
-		reloaded.DefaultModel != "opencode-go/claude-haiku-5-5" {
+		reloaded.DefaultModel != "opencode-go/claude-haiku-5-5" || reloaded.Theme != "batman" {
 		t.Fatalf("reloaded = %+v", reloaded)
 	}
 

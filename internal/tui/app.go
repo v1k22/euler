@@ -17,6 +17,7 @@ import (
 	"euler/internal/settings"
 	"euler/internal/skills"
 	"euler/internal/termui"
+	"euler/internal/theme"
 )
 
 const (
@@ -107,6 +108,12 @@ type App struct {
 	userSettings      settings.Settings
 	settingsDraft     settings.Settings
 	settingsIdx       int
+	settingsStep      settingsStep
+	themesDir         string
+	activeTheme       theme.Theme
+	themeItems        []theme.Info
+	themeIdx          int
+	themeScroll       int
 	sessionID         string
 	sessionTitle      string
 	sessionCreatedAt  time.Time
@@ -189,6 +196,7 @@ func New(ag *agent.Agent, store *session.Store, modelName, thinkingEffort string
 		bgMgr:           ag.BackgroundManager(),
 		store:           store,
 		userSettings:    settings.Default(),
+		activeTheme:     theme.DefaultTheme(),
 		viewMode:        settings.DefaultViewMode,
 		workDir:         wd,
 		modelName:       modelName,
@@ -250,6 +258,57 @@ func (m *App) SetSettingsStore(store *settings.Store, current settings.Settings)
 	if m.agent != nil {
 		m.agent.SetAutoCompact(current.AutoCompact, current.AutoCompactTokens)
 	}
+	m.loadAndApplyTheme(current.Theme)
+}
+
+// SetThemesDir sets the directory scanned for ~/.euler/themes/*.json files and
+// reloads the active theme from it.
+func (m *App) SetThemesDir(dir string) {
+	m.themesDir = dir
+	m.loadAndApplyTheme(m.userSettings.Theme)
+}
+
+func (m *App) loadAndApplyTheme(name string) {
+	loaded, err := theme.Load(m.themesDir, name)
+	if err != nil {
+		loaded = theme.DefaultTheme()
+	}
+	m.applyActiveTheme(loaded)
+}
+
+func (m *App) applyActiveTheme(t theme.Theme) {
+	t = theme.MergeWithDefault(t)
+	m.activeTheme = t
+	applyThemeStyles(t)
+	m.refreshInputStyles()
+	m.md = newMarkdownRendererWithTheme(t)
+	for i := range m.blocks {
+		m.blocks[i].rendered = ""
+		m.blocks[i].renderedWidth = 0
+	}
+	if m.liveBlock != nil {
+		m.liveBlock.rendered = ""
+		m.liveBlock.renderedWidth = 0
+	}
+}
+
+func (m *App) refreshInputStyles() {
+	ph := lipgloss.NewStyle().Foreground(colorSubtle)
+	m.input.PromptStyle = styleUserPrefix
+	m.input.TextStyle = styleUserText
+	m.input.PasteStyle = styleHeaderMeta
+	m.input.PlaceholderStyle = ph
+	m.input.CursorStyle = styleUserPrefix
+
+	m.pickerInput.PromptStyle = styleUserPrefix
+	m.pickerInput.TextStyle = styleUserText
+	m.pickerInput.PlaceholderStyle = ph
+	m.pickerInput.CursorStyle = styleUserPrefix
+
+	m.loginInput.PromptStyle = styleUserPrefix
+	m.loginInput.TextStyle = styleAnswerBody
+	m.loginInput.PlaceholderStyle = ph
+	m.loginInput.CursorStyle = styleUserPrefix
 }
 
 // SetInitialSession configures a saved session to be restored immediately on Init.
@@ -1137,9 +1196,12 @@ func (m *App) View() string {
 		case m.mode == modeModelPicker:
 			statusPart = "select model"
 			rightHint = "type to search · ↑/↓ select · Tab thinking · Enter confirm · Esc cancel "
+		case m.mode == modeSettingsPicker && m.settingsStep == settingsStepThemes:
+			statusPart = "select theme"
+			rightHint = "↑/↓ select · Enter apply · Esc back "
 		case m.mode == modeSettingsPicker:
 			statusPart = "settings"
-			rightHint = "↑/↓ option · ←/→ or Tab value · Enter save · Esc cancel "
+			rightHint = "↑/↓ option · ←/→ value · Enter open/save · Esc cancel "
 		case m.mode == modeSessionPicker:
 			statusPart = "resume session"
 			rightHint = "↑/↓ select · Enter resume · Esc cancel "

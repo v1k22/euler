@@ -166,6 +166,7 @@ func TestLiveDeepSeekEndToEnd(t *testing.T) {
 func TestAgentSteerPreservesThinkingAndAnswerStream(t *testing.T) {
 	var callNum atomic.Int32
 	var sawFullFirstAnswer, sawSteerInReq2 atomic.Bool
+	steerQueued := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := callNum.Add(1)
@@ -182,6 +183,8 @@ func TestAgentSteerPreservesThinkingAndAnswerStream(t *testing.T) {
 			if flusher != nil {
 				flusher.Flush()
 			}
+			// Wait until the test queues the steer during active thinking before finishing the stream.
+			<-steerQueued
 			// Even if the user steers while thinking/writing, the stream must finish cleanly.
 			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"First answer complete.\"},\"finish_reason\":\"stop\"}]}\n\n")
 			fmt.Fprint(w, "data: [DONE]\n\n")
@@ -220,6 +223,7 @@ func TestAgentSteerPreservesThinkingAndAnswerStream(t *testing.T) {
 			if !steered {
 				steered = true
 				steerCh <- "now say 7"
+				close(steerQueued)
 			}
 		case EventAnswerStart:
 			curAnswer.Reset()

@@ -316,3 +316,21 @@ This document records numbered architectural and technical design decisions for 
     - **Isolated from `/resume` / `-s`:** Resuming an existing session always restores that session's own saved model (and syncs its context window) without overwriting `default_model`, so subsequent new sessions continue using the user's sticky model.
 - **Rationale:** Single predictable `~/.euler/` home directory for all Euler data, seamless sticky model choice across new sessions, and zero leakage between resumed historical sessions and new sessions.
 - **Revisit If:** We later add per-project `.euler/settings.json` overrides or sticky thinking effort.
+
+---
+
+## Decision 020: Editable JSON Themes (`~/.euler/themes/*.json`), Batman Theme, & `/settings → themes`
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+- **Context:** Euler's TUI colors were previously light/dark adaptive (`lipgloss.AdaptiveColor` + Glamour `DarkStyleConfig`/`LightStyleConfig`) but compiled into `internal/tui/styles.go`. The user wants full freedom to customize theme colors via editable JSON files under `~/.euler/themes/`, a built-in Gotham-noir **`batman`** theme (shades of white/gray on a dark/black terminal with yellow highlights), and theme switching via `/settings` → `themes` → list.
+- **Decision:**
+  - Create a dedicated `internal/theme` package (`theme.go`, `theme_test.go`) with:
+    - `ColorSpec` supporting both fixed hex strings (`"#FACC15"`) and light/dark adaptive pairs (`{"light": "...", "dark": "..."}`), plus `mode` (`"auto"`, `"dark"`, `"light"`).
+    - Semantic tokens (`user`, `accent`, `bar_active`, `bar_inactive`, `muted`, `subtle`, `tool`, `success`, `answer_header`, `error`, `answer`, `enhanced_star`, `inline_code`, `heading`, `wordmark`), with partial JSON files cleanly inheriting unspecified tokens from `default`.
+    - Built-in `default` (original light/dark adaptive palette) and `batman` (Gotham noir white/silver/zinc grays on black + Bat-signal yellow highlights `#FACC15`/`#FDE047`/`#EAB308`, red reserved for errors & `xhigh`/`max`).
+    - `EnsureBuiltinFiles(~/.euler/themes)` materializes editable `default.json` and `batman.json` on startup without ever clobbering user edits; `List()` merges built-ins with every `*.json` file in `~/.euler/themes/`.
+  - Persist active theme name (`theme`, default `"default"`) in `~/.euler/settings.json`.
+  - Add a `themes` entry to `/settings` (`internal/tui/settings_picker.go`) that opens a borderless bottom themes list sub-panel (`settingsStepThemes`) with live color swatches (`■ ■ ■ ■`), reloads the chosen JSON fresh from disk, updates all Lipgloss + input + Glamour styles, invalidates cached rendered Markdown blocks, and immediately re-renders the current session transcript in place via `rerenderTranscript(ctx)`.
+- **Rationale:** Clean separation of theme schema/discovery (`internal/theme`) from TUI style application (`internal/tui/styles.go`, `markdown.go`), zero changes to the default light/dark experience unless switched, instant edit-and-reload workflow via `~/.euler/themes/*.json`, and seamless integration inside `/settings`.
+- **Revisit If:** We later add automatic filesystem watching (`fsnotify`) for live hot-reload while editing a theme JSON file.

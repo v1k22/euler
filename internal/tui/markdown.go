@@ -9,31 +9,47 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"euler/internal/termui"
+	"euler/internal/theme"
 )
 
 // markdownRenderer wraps charmbracelet/glamour with a compact chat-friendly
 // stylesheet and caches the TermRenderer instance per terminal wrap width.
 type markdownRenderer struct {
 	dark     bool
+	theme    theme.Theme
 	width    int
 	renderer *glamour.TermRenderer
 }
 
 func newMarkdownRenderer() *markdownRenderer {
+	return newMarkdownRendererWithTheme(theme.DefaultTheme())
+}
+
+func newMarkdownRendererWithTheme(t theme.Theme) *markdownRenderer {
 	return &markdownRenderer{
-		dark: lipgloss.HasDarkBackground(),
+		dark:  lipgloss.HasDarkBackground(),
+		theme: theme.MergeWithDefault(t),
 	}
 }
 
 func (r *markdownRenderer) styleConfig() ansi.StyleConfig {
+	t := theme.MergeWithDefault(r.theme)
+	mode := theme.NormalizeMode(t.Mode)
+	useDark := r.dark
+	if mode == "dark" {
+		useDark = true
+	} else if mode == "light" {
+		useDark = false
+	}
+
 	var cfg ansi.StyleConfig
-	codeColor := colorUserBlue.Dark
-	if r.dark {
+	if useDark {
 		cfg = styles.DarkStyleConfig
 	} else {
 		cfg = styles.LightStyleConfig
-		codeColor = colorUserBlue.Light
 	}
+
+	codeColor := t.InlineCode.ResolveHex(mode, useDark)
 
 	// Remove default outer document padding/blank-line wrappers so answers sit
 	// cleanly right beneath the "Euler" header inside the transcript viewport.
@@ -48,8 +64,27 @@ func (r *markdownRenderer) styleConfig() ansi.StyleConfig {
 	cfg.Code.Prefix = ""
 	cfg.Code.Suffix = ""
 
+	if t.Name != theme.DefaultName {
+		if ansColor := t.Answer.ResolveHex(mode, useDark); ansColor != "" {
+			cfg.Document.Color = &ansColor
+		}
+		if accentColor := t.Accent.ResolveHex(mode, useDark); accentColor != "" {
+			cfg.Link.Color = &accentColor
+			cfg.LinkText.Color = &accentColor
+		}
+	}
+
 	// Strip Glamour's raw "## ".."###### " heading prefixes and H1 background box so
 	// headings render cleanly via bold/underline/color instead of literal hash marks.
+	if !t.Heading.IsEmpty() {
+		headColor := t.Heading.ResolveHex(mode, useDark)
+		cfg.Heading.Color = &headColor
+		cfg.H2.Color = &headColor
+		cfg.H3.Color = &headColor
+		cfg.H4.Color = &headColor
+		cfg.H5.Color = &headColor
+		cfg.H6.Color = &headColor
+	}
 	cfg.H1.Prefix = ""
 	cfg.H1.Suffix = ""
 	cfg.H1.BackgroundColor = nil
