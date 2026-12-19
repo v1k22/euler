@@ -1,7 +1,6 @@
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -146,22 +145,14 @@ func (c *Client) streamChatCompletions(
 		toolCallsMap = make(map[int]*ToolCall)
 	)
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if err := readSSEData(resp.Body, func(data string) (bool, error) {
 		if data == "[DONE]" {
-			break
+			return true, nil
 		}
 
 		var chunk StreamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return false, nil
 		}
 
 		if chunk.Usage != nil && cb.OnUsage != nil {
@@ -169,7 +160,7 @@ func (c *Client) streamChatCompletions(
 		}
 
 		if len(chunk.Choices) == 0 {
-			continue
+			return false, nil
 		}
 		choice := chunk.Choices[0]
 		delta := choice.Delta
@@ -211,9 +202,8 @@ func (c *Client) streamChatCompletions(
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			finishReason = *choice.FinishReason
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
+		return false, nil
+	}); err != nil {
 		return Message{}, "", fmt.Errorf("read stream: %w", err)
 	}
 

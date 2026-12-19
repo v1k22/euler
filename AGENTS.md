@@ -118,6 +118,7 @@ echo "list go files" | ./euler -p -
     │   ├── cost.go                  # Per-model USD pricing parser (live /models + fallbacks), tiered cost calculator, & `$0.000` formatter
     │   ├── provider.go              # Multi-provider registry (`deepseek`, `opencode-go`, `chatgpt`), dynamic OAuth hooks, & routing
     │   ├── client.go                # Multi-provider client, dynamic `GET /models` route cache, & protocol dispatcher
+    │   ├── sse.go                   # Unbounded `bufio.Reader` SSE `data:` line reader shared across all 4 wire adapters
     │   ├── api_chat_completions.go  # OpenAI / DeepSeek Chat Completions SSE wire adapter
     │   ├── api_anthropic.go         # Anthropic Messages SSE wire adapter (Claude adaptive thinking, Qwen/MiniMax budgets, tool_use)
     │   ├── api_responses.go         # OpenAI Responses SSE wire adapter (GPT-6/5.6 Luna, Grok 4.7, function_call)

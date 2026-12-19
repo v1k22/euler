@@ -1,7 +1,6 @@
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -230,17 +229,9 @@ func (c *Client) streamGoogleGemini(
 		toolCalls      []ToolCall
 	)
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if err := readSSEData(resp.Body, func(data string) (bool, error) {
 		if data == "" || data == "[DONE]" {
-			continue
+			return false, nil
 		}
 
 		var chunk struct {
@@ -270,11 +261,11 @@ func (c *Client) streamGoogleGemini(
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return false, nil
 		}
 
 		if chunk.Error != nil && chunk.Error.Message != "" {
-			return Message{}, "", fmt.Errorf("%s gemini error: %s", prov.ID, chunk.Error.Message)
+			return true, fmt.Errorf("%s gemini error: %s", prov.ID, chunk.Error.Message)
 		}
 
 		if chunk.UsageMetadata != nil && cb.OnUsage != nil {
@@ -288,7 +279,7 @@ func (c *Client) streamGoogleGemini(
 		}
 
 		if len(chunk.Candidates) == 0 {
-			continue
+			return false, nil
 		}
 		cand := chunk.Candidates[0]
 		if cand.Content != nil {
@@ -348,9 +339,8 @@ func (c *Client) streamGoogleGemini(
 				finishReason = "stop"
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
+		return false, nil
+	}); err != nil {
 		return Message{}, "", fmt.Errorf("read gemini stream: %w", err)
 	}
 

@@ -122,29 +122,32 @@ func (p *Profile) Check(ctx context.Context, model string) (string, error) {
 	}
 	defer body.Close()
 
-	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 4096), 4<<20)
+	br := bufio.NewReaderSize(body, 64*1024)
 	var text strings.Builder
-	for sc.Scan() {
-		line, ok := strings.CutPrefix(sc.Text(), "data:")
-		if !ok {
-			continue
+	for {
+		rawLine, readErr := br.ReadString('\n')
+		if len(rawLine) > 0 {
+			if line, ok := strings.CutPrefix(strings.TrimSpace(rawLine), "data:"); ok {
+				var event struct{ Type, Delta string }
+				if json.Unmarshal([]byte(strings.TrimSpace(line)), &event) != nil {
+					return "", errors.New("invalid event before response.completed")
+				}
+				switch event.Type {
+				case "response.output_text.delta":
+					text.WriteString(event.Delta)
+				case "response.completed", "response.done":
+					return strings.TrimSpace(text.String()), nil
+				case "response.failed", "response.incomplete", "error":
+					return "", fmt.Errorf("inference stopped with %s", event.Type)
+				}
+			}
 		}
-		var event struct{ Type, Delta string }
-		if json.Unmarshal([]byte(line), &event) != nil {
-			return "", errors.New("invalid event before response.completed")
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return "", readErr
 		}
-		switch event.Type {
-		case "response.output_text.delta":
-			text.WriteString(event.Delta)
-		case "response.completed":
-			return strings.TrimSpace(text.String()), nil
-		case "response.failed", "response.incomplete", "error":
-			return "", fmt.Errorf("inference stopped with %s", event.Type)
-		}
-	}
-	if err = sc.Err(); err != nil {
-		return "", err
 	}
 	return "", errors.New("stream ended before response.completed")
 }

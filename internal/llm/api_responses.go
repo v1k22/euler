@@ -1,7 +1,6 @@
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -195,17 +194,9 @@ func (c *Client) streamOpenAIResponses(
 		callsByItemID = make(map[string]*ToolCall)
 	)
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if err := readSSEData(resp.Body, func(data string) (bool, error) {
 		if data == "" || data == "[DONE]" {
-			continue
+			return false, nil
 		}
 
 		var ev struct {
@@ -241,20 +232,20 @@ func (c *Client) streamOpenAIResponses(
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			continue
+			return false, nil
 		}
 
 		switch ev.Type {
 		case "error":
 			if ev.Error != nil && ev.Error.Message != "" {
-				return Message{}, "", fmt.Errorf("%s responses error: %s", prov.ID, ev.Error.Message)
+				return true, fmt.Errorf("%s responses error: %s", prov.ID, ev.Error.Message)
 			}
 
 		case "response.failed":
 			if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
-				return Message{}, "", fmt.Errorf("%s responses failed: %s", prov.ID, ev.Response.Error.Message)
+				return true, fmt.Errorf("%s responses failed: %s", prov.ID, ev.Response.Error.Message)
 			}
-			return Message{}, "", fmt.Errorf("%s responses failed", prov.ID)
+			return true, fmt.Errorf("%s responses failed", prov.ID)
 
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			if ev.Delta != "" {
@@ -364,9 +355,8 @@ func (c *Client) streamOpenAIResponses(
 				}
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
+		return false, nil
+	}); err != nil {
 		return Message{}, "", fmt.Errorf("read responses stream: %w", err)
 	}
 

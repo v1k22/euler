@@ -1,7 +1,6 @@
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -221,17 +220,9 @@ func (c *Client) streamAnthropicMessages(
 		hasUsage           bool
 	)
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if err := readSSEData(resp.Body, func(data string) (bool, error) {
 		if data == "" || data == "[DONE]" {
-			continue
+			return false, nil
 		}
 
 		var ev struct {
@@ -272,13 +263,13 @@ func (c *Client) streamAnthropicMessages(
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			continue
+			return false, nil
 		}
 
 		switch ev.Type {
 		case "error":
 			if ev.Error != nil && ev.Error.Message != "" {
-				return Message{}, "", fmt.Errorf("%s api error: %s", prov.ID, ev.Error.Message)
+				return true, fmt.Errorf("%s api error: %s", prov.ID, ev.Error.Message)
 			}
 
 		case "message_start":
@@ -294,7 +285,7 @@ func (c *Client) streamAnthropicMessages(
 
 		case "content_block_start":
 			if ev.ContentBlock == nil {
-				continue
+				return false, nil
 			}
 			switch ev.ContentBlock.Type {
 			case "tool_use":
@@ -329,7 +320,7 @@ func (c *Client) streamAnthropicMessages(
 
 		case "content_block_delta":
 			if ev.Delta == nil {
-				continue
+				return false, nil
 			}
 			switch ev.Delta.Type {
 			case "thinking_delta":
@@ -381,9 +372,8 @@ func (c *Client) streamAnthropicMessages(
 				hasUsage = true
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
+		return false, nil
+	}); err != nil {
 		return Message{}, "", fmt.Errorf("read anthropic stream: %w", err)
 	}
 

@@ -731,3 +731,36 @@ func TestModelCatalogSaveLoadAndFormatTable(t *testing.T) {
 		t.Fatalf("unexpected filtered catalog table:\n%s", filtered)
 	}
 }
+
+func TestOpenAIResponsesHandlesMultiMegabyteSSELine(t *testing.T) {
+	// Simulates a >3MB response.completed SSE event (e.g., large encrypted reasoning /
+	// tool output payload) that previously tripped bufio.Scanner's 2MB token limit.
+	hugePadding := strings.Repeat("x", 3*1024*1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n")
+		fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"encrypted_blob\":%q,\"usage\":{\"input_tokens\":5000,\"output_tokens\":200,\"total_tokens\":5200,\"input_tokens_details\":{\"cached_tokens\":4500}}}}\n\n", hugePadding)
+	}))
+	defer srv.Close()
+
+	client := NewClient("https://unused.example", "", "chatgpt/gpt-6.3-astra", "high")
+	client.RegisterProvider(ProviderConfig{
+		ID:           ProviderChatGPT,
+		Name:         "ChatGPT",
+		BaseURL:      srv.URL,
+		APIKey:       "tok",
+		DefaultAPI:   APIOpenAIResponses,
+		DisableStore: true,
+	})
+
+	var gotUsage Usage
+	msg, finish, err := client.StreamChat(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, StreamCallbacks{
+		OnUsage: func(u Usage) { gotUsage = u },
+	})
+	if err != nil {
+		t.Fatalf("expected >3MB SSE line to succeed without bufio.Scanner error, got: %v", err)
+	}
+	if finish != "stop" || msg.Content != "done" || gotUsage.PromptCacheHitTokens != 4500 {
+		t.Fatalf("unexpected result: msg=%+v finish=%q usage=%+v", msg, finish, gotUsage)
+	}
+}
