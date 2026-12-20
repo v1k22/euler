@@ -1,21 +1,48 @@
 package ultra
 
 import (
+	"context"
+	"strings"
 	"sync"
 	"unicode/utf8"
 )
 
-const liveMaxBytes = 32 * 1024
+const (
+	liveMaxBytes         = 32 * 1024
+	liveMaxActivityBytes = 200
+)
 
-type liveEntry struct {
-	gen  uint64
-	text string
+type liveThinkingCtxKey struct{}
+
+// withLiveThinkingCallback attaches an optional per-call reasoning delta hook
+// without changing the Planner interface signature.
+func withLiveThinkingCallback(ctx context.Context, fn func(string)) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, liveThinkingCtxKey{}, fn)
 }
 
-// livePreview tracks ephemeral, in-memory streamed answer previews per agent
-// under a dedicated mutex isolated from engine scheduling and DB persistence.
-// It stores only streamed public answer deltas (never private model reasoning)
-// and never performs DB writes.
+func liveThinkingCallbackFromContext(ctx context.Context) func(string) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(liveThinkingCtxKey{}).(func(string))
+	return fn
+}
+
+type liveEntry struct {
+	gen          uint64
+	text         string
+	activity     string
+	thinkingTail string
+}
+
+// livePreview tracks ephemeral, in-memory streamed answer previews and compact
+// current activity (thinking / running tool) per agent under a dedicated mutex
+// isolated from engine scheduling and DB persistence.
+// Agent.Live stores only streamed public answer deltas (never private reasoning);
+// Agent.LiveActivity holds a short status snippet for the live minimalistic spinner.
 type livePreview struct {
 	mu      sync.RWMutex
 	nextGen uint64
@@ -52,6 +79,51 @@ func (l *livePreview) append(id string, gen uint64, delta string) {
 		combined = liveTrimTailUTF8(combined, liveMaxBytes)
 	}
 	ent.text = combined
+	ent.activity = ""
+	l.entries[id] = ent
+	l.mu.Unlock()
+}
+
+func (l *livePreview) appendThinking(id string, gen uint64, delta string) {
+	if l == nil || id == "" || delta == "" {
+		return
+	}
+	l.mu.Lock()
+	ent, ok := l.entries[id]
+	if !ok || ent.gen != gen {
+		l.mu.Unlock()
+		return
+	}
+	combined := ent.thinkingTail + delta
+	if len(combined) > liveMaxActivityBytes {
+		combined = liveTrimTailUTF8(combined, liveMaxActivityBytes)
+	}
+	ent.thinkingTail = combined
+	snippet := strings.Join(strings.Fields(strings.TrimSpace(combined)), " ")
+	if snippet != "" {
+		ent.activity = "Thinking: (" + snippet + ")"
+	} else {
+		ent.activity = "Thinking..."
+	}
+	l.entries[id] = ent
+	l.mu.Unlock()
+}
+
+func (l *livePreview) setActivity(id string, gen uint64, activity string) {
+	if l == nil || id == "" {
+		return
+	}
+	l.mu.Lock()
+	ent, ok := l.entries[id]
+	if !ok || ent.gen != gen {
+		l.mu.Unlock()
+		return
+	}
+	clean := strings.Join(strings.Fields(strings.TrimSpace(activity)), " ")
+	if len(clean) > liveMaxActivityBytes {
+		clean = liveTrimTailUTF8(clean, liveMaxActivityBytes)
+	}
+	ent.activity = clean
 	l.entries[id] = ent
 	l.mu.Unlock()
 }
@@ -95,8 +167,8 @@ func (l *livePreview) get(id string) string {
 	return text
 }
 
-// splice populates Agent.Live on a status Snapshot for currently running agents
-// without touching persisted storage.
+// splice populates Agent.Live and Agent.LiveActivity on a status Snapshot for
+// currently running agents without touching persisted storage.
 func (l *livePreview) splice(snap *Snapshot) {
 	if l == nil || snap == nil || len(snap.Agents) == 0 {
 		return
@@ -109,17 +181,23 @@ func (l *livePreview) splice(snap *Snapshot) {
 	for i := range snap.Agents {
 		if snap.Agents[i].Status != "running" {
 			snap.Agents[i].Live = ""
+			snap.Agents[i].LiveActivity = ""
 			continue
 		}
-		if ent, ok := l.entries[snap.Agents[i].ID]; ok && ent.text != "" {
-			snap.Agents[i].Live = ent.text
+		if ent, ok := l.entries[snap.Agents[i].ID]; ok {
+			if ent.text != "" {
+				snap.Agents[i].Live = ent.text
+			}
+			if ent.activity != "" {
+				snap.Agents[i].LiveActivity = ent.activity
+			}
 		}
 	}
 	l.mu.RUnlock()
 }
 
 func liveTrimTailUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
+	if len(s) <= maxBytes {
 		return s
 	}
 	start := len(s) - maxBytes

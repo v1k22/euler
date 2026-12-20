@@ -180,7 +180,7 @@ func TestUltraTUIFooterCostModelViewsAndContext(t *testing.T) {
 	// 3. /views minimalistic collapses tool + status into a single ▸ summary line while keeping answer.
 	ui.dispatchSlashCommand("/views minimalistic", ctx)
 	committedMin := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
-	if !strings.Contains(committedMin, "▸ 1 tool call, 1 update") || !strings.Contains(committedMin, "All green.") {
+	if !strings.Contains(committedMin, "▸ Tool call 1 time, 1 update") || !strings.Contains(committedMin, "All green.") {
 		t.Fatalf("expected minimalistic collapsed summary + answer:\n%s", committedMin)
 	}
 

@@ -232,7 +232,19 @@ func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSl
 
 		liveGen := e.live.begin(id)
 		chatStart := time.Now()
-		reply, chatErr := e.planner.Chat(chatCtx, chatAgent, sys, toolDefs, func(delta string) {
+		var thinkStart time.Time
+		var thinkEnd time.Time
+		liveChatCtx := withLiveThinkingCallback(chatCtx, func(delta string) {
+			if delta == "" {
+				return
+			}
+			if thinkStart.IsZero() {
+				thinkStart = time.Now()
+			}
+			thinkEnd = time.Now()
+			e.live.appendThinking(id, liveGen, delta)
+		})
+		reply, chatErr := e.planner.Chat(liveChatCtx, chatAgent, sys, toolDefs, func(delta string) {
 			if delta == "" {
 				return
 			}
@@ -241,8 +253,15 @@ func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSl
 		e.live.clearIfGen(id, liveGen)
 		e.workerSetChatCancel(slot, nil)
 		chatCancel()
+		chatDur := time.Since(chatStart)
 		if chatErr == nil {
-			e.engineRecordTelemetry(id, time.Since(chatStart).Milliseconds(), 0, 0, 0)
+			e.engineRecordTelemetry(id, chatDur.Milliseconds(), 0, 0, 0)
+		}
+		var thinkDur time.Duration
+		if !thinkStart.IsZero() && !thinkEnd.IsZero() {
+			thinkDur = thinkEnd.Sub(thinkStart)
+		} else if strings.TrimSpace(reply.ReasoningContent) != "" {
+			thinkDur = chatDur
 		}
 
 		if chatErr != nil {
@@ -257,12 +276,12 @@ func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSl
 
 		// Final assistant answer (no tool calls).
 		if len(reply.ToolCalls) == 0 {
-			e.workerCompleteAnswer(id, reply)
+			e.workerCompleteAnswer(id, reply, thinkDur)
 			return
 		}
 
 		// Execute assistant tool calls and atomically checkpoint the complete exchange.
-		continueTurn := e.workerHandleToolExchange(runCtx, id, reply)
+		continueTurn := e.workerHandleToolExchange(runCtx, id, reply, thinkDur)
 		if !continueTurn {
 			return
 		}
@@ -290,7 +309,7 @@ func (e *Engine) workerPersistCompaction(id string, compacted []llm.Message) boo
 	return applied
 }
 
-func (e *Engine) workerCompleteAnswer(id string, reply llm.Message) {
+func (e *Engine) workerCompleteAnswer(id string, reply llm.Message, thinkDur time.Duration) {
 	ts := now()
 	var freshAgent Agent
 	shouldFinish := false
@@ -301,6 +320,13 @@ func (e *Engine) workerCompleteAnswer(id string, reply llm.Message) {
 			return nil
 		}
 		a.History = append(a.History, reply)
+		if tText := workerFormatThinkingLine(reply.ReasoningContent, thinkDur); tText != "" {
+			a.Transcript = append(a.Transcript, Line{
+				Kind: "thinking",
+				Text: tText,
+				At:   ts,
+			})
+		}
 		if strings.TrimSpace(reply.Content) != "" {
 			a.Transcript = append(a.Transcript, Line{
 				Kind: "assistant",
@@ -373,7 +399,7 @@ func (e *Engine) workerCompleteAnswer(id string, reply llm.Message) {
 	e.engineMaybeEvict()
 }
 
-func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, reply llm.Message) bool {
+func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, reply llm.Message, thinkDur time.Duration) bool {
 	toolResults := make([]llm.Message, 0, len(reply.ToolCalls))
 	toolLines := make([]Line, 0, len(reply.ToolCalls))
 
@@ -449,9 +475,12 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 		} else if args := strings.TrimSpace(call.Function.Arguments); args != "" && !json.Valid([]byte(args)) {
 			res = "error: invalid JSON tool arguments"
 		} else {
+			toolGen := e.live.begin(id)
+			e.live.setActivity(id, toolGen, workerFormatLiveToolActivity(call))
 			toolStart := time.Now()
 			res, suspend, execErr = e.workerExecute(runCtx, a, call)
 			toolMS := time.Since(toolStart).Milliseconds()
+			e.live.clearIfGen(id, toolGen)
 			if runCtx.Err() != nil {
 				// Cancelled or engine shutting down mid-tool: do not overwrite cancel or checkpoint uncertain partial state.
 				return false
@@ -511,6 +540,13 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 
 		a.History = append(a.History, reply)
 		a.History = append(a.History, toolResults...)
+		if tText := workerFormatThinkingLine(reply.ReasoningContent, thinkDur); tText != "" {
+			a.Transcript = append(a.Transcript, Line{
+				Kind: "thinking",
+				Text: tText,
+				At:   ts,
+			})
+		}
 		if strings.TrimSpace(reply.Content) != "" {
 			a.Transcript = append(a.Transcript, Line{
 				Kind: "assistant",
@@ -1028,6 +1064,39 @@ func workerToolArgSummary(name, argsJSON string) string {
 	default:
 		return ""
 	}
+}
+
+func workerFormatThinkingLine(reasoning string, dur time.Duration) string {
+	trimmed := strings.TrimSpace(reasoning)
+	if trimmed == "" {
+		return ""
+	}
+	const maxStored = 2000
+	if len(trimmed) > maxStored {
+		trimmed = trimmed[:maxStored] + "…"
+	}
+	if dur >= 100*time.Millisecond {
+		return fmt.Sprintf("for %.1fs\n%s", dur.Seconds(), trimmed)
+	}
+	return "\n" + trimmed
+}
+
+func workerFormatLiveToolActivity(call llm.ToolCall) string {
+	name := strings.TrimSpace(call.Function.Name)
+	if name == "" {
+		return "Tool"
+	}
+	arg := strings.Trim(workerToolArgSummary(name, call.Function.Arguments), `"`)
+	if name == toolNameBash {
+		if arg != "" {
+			return "Bash: (" + arg + ")"
+		}
+		return "Bash"
+	}
+	if arg != "" {
+		return name + ": (" + arg + ")"
+	}
+	return name
 }
 
 func workerEstimateTokens(history []llm.Message) int {

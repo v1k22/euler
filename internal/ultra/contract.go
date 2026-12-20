@@ -78,6 +78,7 @@ type State struct {
 type Agent struct {
 	ID, Name, Role, Parent, TaskID, Status, Summary, Project, Path, Branch, Host, Model, Effort string
 	Live                                                                                        string
+	LiveActivity                                                                                string
 	CostUSD                                                                                     float64
 	LastPromptTokens                                                                            int
 	LastCacheHitTokens                                                                          int

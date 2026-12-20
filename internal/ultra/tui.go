@@ -40,6 +40,8 @@ type tuiMode int
 const (
 	tuiModePrompt tuiMode = iota
 	tuiModeAgentPicker
+	tuiModeViewPicker
+	tuiModeEffortPicker
 )
 
 type tuiPollResultMsg struct {
@@ -207,11 +209,14 @@ type ultraTUI struct {
 	pollTimeout   time.Duration
 	actionTimeout time.Duration
 
-	styles        tuiStyles
-	md            *tuiMarkdown
-	settingsStore *settings.Store
-	userSettings  settings.Settings
-	viewMode      string
+	styles          tuiStyles
+	md              *tuiMarkdown
+	settingsStore   *settings.Store
+	userSettings    settings.Settings
+	viewMode        string
+	agentViews      map[string]string
+	sliderIdx       int
+	renderedRunning bool
 
 	width       int
 	height      int
@@ -263,6 +268,7 @@ func newUltraTUI(call Call, opts ...tuiOption) *ultraTUI {
 		settingsStore: stStore,
 		userSettings:  userSettings,
 		viewMode:      viewMode,
+		agentViews:    make(map[string]string),
 		width:         80,
 		height:        24,
 		mode:          tuiModePrompt,
@@ -455,6 +461,14 @@ func (m *ultraTUI) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 
 	if m.mode == tuiModeAgentPicker {
 		m.handlePickerKey(ev, ctx)
+		return
+	}
+	if m.mode == tuiModeViewPicker {
+		m.handleViewPickerKey(ev, ctx)
+		return
+	}
+	if m.mode == tuiModeEffortPicker {
+		m.handleEffortPickerKey(ev, ctx)
 		return
 	}
 
@@ -685,12 +699,15 @@ func (m *ultraTUI) syncActiveTranscript(ctx *termui.Context) {
 		return
 	}
 	if tuiLinesHavePrefix(ag.Transcript, m.renderedLines) {
-		if m.viewMode == "minimalistic" && len(ag.Transcript) > len(m.renderedLines) {
+		isMin := m.effectiveViewMode(ag) == "minimalistic"
+		isRunning := tuiDefaultStatus(ag.Status) == "running"
+		if isMin && (len(ag.Transcript) > len(m.renderedLines) || m.renderedRunning != isRunning) {
 			m.resetAndRenderActive(ctx)
 			return
 		}
 		m.commitTranscriptSlice(ag, ag.Transcript[len(m.renderedLines):], ctx)
 		m.renderedLines = slices.Clone(ag.Transcript)
+		m.renderedRunning = isRunning
 		return
 	}
 	m.resetAndRenderActive(ctx)
@@ -712,10 +729,12 @@ func (m *ultraTUI) resetAndRenderActive(ctx *termui.Context) {
 	if liveAg, ok := m.agentByID(m.activeAgent); ok {
 		m.commitTranscriptSlice(liveAg, liveAg.Transcript, ctx)
 		m.renderedLines = slices.Clone(liveAg.Transcript)
-		if len(liveAg.Transcript) == 0 && m.activeAgent != Leader {
+		m.renderedRunning = tuiDefaultStatus(liveAg.Status) == "running"
+		if len(liveAg.Transcript) == 0 && m.activeAgent != Leader && !m.renderedRunning {
 			ctx.Commit(m.renderNotice("No transcript activity yet for "+tuiAgentLabel(liveAg)+".") + "\n")
 		}
 	} else if m.activeAgent != Leader {
+		m.renderedRunning = false
 		ctx.Commit(m.renderNotice("Agent "+m.activeAgent+" is no longer present (use /agent-view to return to leader).") + "\n")
 	}
 }
@@ -1485,7 +1504,15 @@ func (m *ultraTUI) View() string {
 
 	var below []string
 
-	if m.mode == tuiModeAgentPicker {
+	if m.mode == tuiModeViewPicker {
+		if slider := m.renderViewSlider(); slider != "" {
+			below = append(below, slider)
+		}
+	} else if m.mode == tuiModeEffortPicker {
+		if slider := m.renderEffortSlider(); slider != "" {
+			below = append(below, slider)
+		}
+	} else if m.mode == tuiModeAgentPicker {
 		// In /agent-view picker mode, prioritize the tree picker within budget so it
 		// stays usable even on short/narrow terminals.
 		rows := m.pickerTreeRows()
@@ -1547,18 +1574,36 @@ func (m *ultraTUI) View() string {
 		parts = append(parts, footer)
 	}
 	chrome := strings.Join(parts, "\n")
+	chromeLines := strings.Count(chrome, "\n") + 1
+	avail := m.height - chromeLines
+
+	var liveHeader string
+	if m.effectiveViewMode(activeAg) == "minimalistic" && tuiDefaultStatus(activeAg.Status) == "running" {
+		if minLine := m.renderMinimalisticLiveLine(activeAg); minLine != "" {
+			liveHeader = minLine
+		}
+	}
+
 	if liveText != "" {
-		chromeLines := strings.Count(chrome, "\n") + 1
-		avail := m.height - chromeLines
-		if avail >= 2 {
-			if liveBlock := m.renderLivePreview(activeAg, liveText, avail-1); liveBlock != "" {
-				return liveBlock + "\n\n" + chrome
+		budget := avail
+		prefix := ""
+		if liveHeader != "" && budget >= 3 {
+			prefix = liveHeader + "\n"
+			budget--
+		}
+		if budget >= 2 {
+			if liveBlock := m.renderLivePreview(activeAg, liveText, budget-1); liveBlock != "" {
+				return prefix + liveBlock + "\n\n" + chrome
 			}
-		} else if avail == 1 {
+		} else if budget == 1 {
 			if liveBlock := m.renderLivePreview(activeAg, liveText, 1); liveBlock != "" {
 				return liveBlock + "\n" + chrome
 			}
 		}
+	} else if liveHeader != "" && avail >= 2 {
+		return liveHeader + "\n\n" + chrome
+	} else if liveHeader != "" && avail == 1 {
+		return liveHeader + "\n" + chrome
 	}
 	return chrome
 }
@@ -1568,6 +1613,12 @@ func (m *ultraTUI) renderFooter(activeAg Agent) string {
 	var hint string
 
 	switch {
+	case m.mode == tuiModeViewPicker:
+		leftStatus = "views"
+		hint = "←/→ slide · Enter select · Esc back"
+	case m.mode == tuiModeEffortPicker:
+		leftStatus = "effort"
+		hint = "←/→ slide · Enter select · Esc back"
 	case m.mode == tuiModeAgentPicker:
 		leftStatus = "agent-view"
 		hint = "↑/↓ select · Enter attach · Esc dismiss"

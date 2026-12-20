@@ -333,6 +333,11 @@ func (p *ultraPlanner) Chat(ctx context.Context, a Agent, system string, tools [
 			ThinkingEffort: effort,
 		},
 		llm.StreamCallbacks{
+			OnReasoningDelta: func(delta string) {
+				if thinkCb := liveThinkingCallbackFromContext(ctx); thinkCb != nil && delta != "" {
+					thinkCb(delta)
+				}
+			},
 			OnContentDelta: func(delta string) {
 				if onText != nil && delta != "" {
 					onText(delta)

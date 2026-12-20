@@ -421,6 +421,40 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 		}
 		return tuiIndentBlock(hdr + "\n" + body)
 
+	case "thinking":
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			return ""
+		}
+		parts := strings.SplitN(text, "\n", 2)
+		durLabel := strings.TrimSpace(parts[0])
+		body := trimmed
+		if len(parts) == 2 {
+			body = strings.TrimSpace(parts[1])
+		}
+		hdrLabel := "Thought"
+		if strings.HasPrefix(durLabel, "for ") {
+			hdrLabel = "Thought " + durLabel
+		}
+		if m.effectiveViewMode(a) != "expanded" {
+			one := tuiOneLine(body)
+			avail := cw - len(hdrLabel) - 5
+			if avail < 10 {
+				avail = 10
+			}
+			line := hdrLabel
+			if one != "" {
+				line += " (" + tuiTruncateCols(one, avail) + ")"
+			}
+			return tuiIndentBlock("○ " + m.styles.statusLine.Render(line))
+		}
+		outW := cw - 2
+		if outW < 10 {
+			outW = 10
+		}
+		renderedBody := m.styles.statusLine.Width(outW).Render(tuiTruncateLines(body, tuiMaxToolLines))
+		return tuiIndentBlock(m.styles.headerMeta.Render("○ "+hdrLabel) + "\n" + renderedBody)
+
 	case "status":
 		one := tuiOneLine(text)
 		if one == "" {
@@ -444,7 +478,7 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 			avail = 10
 		}
 		hdr := m.styles.toolHeader.Render("● tool") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
-		if m.viewMode != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
+		if m.effectiveViewMode(a) != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
 			return tuiIndentBlock(hdr)
 		}
 		outW := cw - 2
@@ -466,7 +500,7 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 			avail = 10
 		}
 		hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
-		if m.viewMode != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
+		if m.effectiveViewMode(a) != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
 			return tuiIndentBlock(hdr)
 		}
 		outW := cw - 2
@@ -491,7 +525,7 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 // Leader in default view so launching an agent reads as Leader's single natural
 // human acknowledgement (while /views expanded still shows all raw plumbing).
 func (m *ultraTUI) shouldHideDelegationPlumbing(a Agent, kind, text string) bool {
-	if m.viewMode == "expanded" {
+	if m.effectiveViewMode(a) == "expanded" {
 		return false
 	}
 	if a.ID != Leader && a.Role != Leader {

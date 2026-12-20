@@ -102,11 +102,48 @@ func (m *ultraTUI) refreshInputStyles() {
 	}
 }
 
+// effectiveViewMode returns the active transcript detail mode for ag.
+// Any explicit per-agent selection made via /views takes precedence; otherwise
+// Seniors and Juniors default to "minimalistic" (single-line counter summary)
+// and Leader uses m.viewMode (defaulting to "default").
+func (m *ultraTUI) effectiveViewMode(ag Agent) string {
+	if m.agentViews != nil && ag.ID != "" {
+		if mode, ok := m.agentViews[ag.ID]; ok && mode != "" {
+			return mode
+		}
+	}
+	if ag.ID != "" && ag.ID != Leader && ag.Role != Leader {
+		return "minimalistic"
+	}
+	return m.viewMode
+}
+
+func (m *ultraTUI) applyViewModeSelection(mode string, ctx *termui.Context) {
+	targetID := m.activeAgent
+	if targetID == "" {
+		targetID = Leader
+	}
+	if m.agentViews == nil {
+		m.agentViews = make(map[string]string)
+	}
+	m.agentViews[targetID] = mode
+	if targetID == Leader {
+		m.viewMode = mode
+		if m.settingsStore != nil {
+			m.userSettings.ViewMode = mode
+			_ = m.settingsStore.Save(m.userSettings)
+		}
+	}
+	if ctx != nil {
+		m.resetAndRenderActive(ctx)
+		ag := m.activeAgentInfo(targetID)
+		ctx.Commit(m.renderNotice(fmt.Sprintf("Switched view (%s) to %s", tuiAgentLabel(ag), mode)) + "\n")
+	}
+}
+
 func (m *ultraTUI) handleViewsCommand(rest string, ctx *termui.Context) {
 	if strings.TrimSpace(rest) == "" {
-		if ctx != nil {
-			ctx.Commit(m.renderNotice(fmt.Sprintf("Current view: %s (options: minimalistic, default, expanded — usage: /views <mode>)", m.viewMode)) + "\n")
-		}
+		m.openViewPicker()
 		return
 	}
 	lower := strings.ToLower(strings.TrimSpace(rest))
@@ -118,16 +155,7 @@ func (m *ultraTUI) handleViewsCommand(rest string, ctx *termui.Context) {
 		}
 		return
 	}
-	mode := tuiNormalizeUltraViewMode(lower)
-	m.viewMode = mode
-	if m.settingsStore != nil {
-		m.userSettings.ViewMode = mode
-		_ = m.settingsStore.Save(m.userSettings)
-	}
-	if ctx != nil {
-		m.resetAndRenderActive(ctx)
-		ctx.Commit(m.renderNotice("Switched view to "+mode) + "\n")
-	}
+	m.applyViewModeSelection(tuiNormalizeUltraViewMode(lower), ctx)
 }
 
 func (m *ultraTUI) handleThemeCommand(rest string, ctx *termui.Context) {
@@ -210,9 +238,7 @@ func (m *ultraTUI) handleEffortCommand(rest string, ctx *termui.Context) {
 	}
 	level := strings.ToLower(strings.TrimSpace(rest))
 	if level == "" {
-		if ctx != nil {
-			ctx.Commit(m.renderNotice(fmt.Sprintf("%s thinking effort: %s (valid: off, low, medium, high, xhigh, max — usage: /effort <level>)", tuiAgentLabel(ag), curEffort)) + "\n")
-		}
+		m.openEffortPicker()
 		return
 	}
 	if level == "none" {
@@ -409,65 +435,172 @@ func (m *ultraTUI) renderContextReport(ag Agent) string {
 	return tuiIndentBlock(strings.Join(outLines, "\n"))
 }
 
-// commitTranscriptSlice renders lines according to the active viewMode:
-//   - "expanded": full tool outputs and peer bodies
-//   - "default": compact 1-line tool/status/peer headers + full Markdown answers
-//   - "minimalistic": collapses contiguous inner-chain (status/tool/peer) runs into a single summary line
+type tuiInnerRunStats struct {
+	thoughtCount int
+	toolCount    int
+	peerCount    int
+	statusCount  int
+	firstAt      int64
+	lastAt       int64
+}
+
+func (s *tuiInnerRunStats) add(ln Line) {
+	switch ln.Kind {
+	case "thinking":
+		s.thoughtCount++
+	case "tool":
+		s.toolCount++
+	case "peer":
+		s.peerCount++
+	case "status":
+		s.statusCount++
+	}
+	if ln.At > 0 {
+		if s.firstAt == 0 || ln.At < s.firstAt {
+			s.firstAt = ln.At
+		}
+		if ln.At > s.lastAt {
+			s.lastAt = ln.At
+		}
+	}
+}
+
+func (s tuiInnerRunStats) empty() bool {
+	return s.thoughtCount == 0 && s.toolCount == 0 && s.peerCount == 0 && s.statusCount == 0
+}
+
+func (s tuiInnerRunStats) formatSummary(liveNow int64) string {
+	var parts []string
+	if s.thoughtCount == 1 {
+		parts = append(parts, "Thought 1 time")
+	} else if s.thoughtCount > 1 {
+		parts = append(parts, fmt.Sprintf("Thought %d times", s.thoughtCount))
+	}
+	if s.toolCount == 1 {
+		parts = append(parts, "Tool call 1 time")
+	} else if s.toolCount > 1 {
+		parts = append(parts, fmt.Sprintf("Tool call %d times", s.toolCount))
+	}
+	if s.peerCount == 1 {
+		parts = append(parts, "1 peer msg")
+	} else if s.peerCount > 1 {
+		parts = append(parts, fmt.Sprintf("%d peer msgs", s.peerCount))
+	}
+	if s.statusCount == 1 {
+		parts = append(parts, "1 update")
+	} else if s.statusCount > 1 {
+		parts = append(parts, fmt.Sprintf("%d updates", s.statusCount))
+	}
+	summary := strings.Join(parts, ", ")
+	endAt := s.lastAt
+	if liveNow > endAt {
+		endAt = liveNow
+	}
+	if s.firstAt > 0 && endAt > s.firstAt && endAt-s.firstAt >= 100 {
+		dur := float64(endAt-s.firstAt) / 1000.0
+		if summary != "" {
+			summary += fmt.Sprintf(" · %.1fs", dur)
+		} else {
+			summary = fmt.Sprintf("%.1fs", dur)
+		}
+	}
+	return summary
+}
+
+func tuiIsMinimalisticInnerKind(kind string) bool {
+	switch kind {
+	case "thinking", "tool", "peer", "status":
+		return true
+	default:
+		return false
+	}
+}
+
+// commitTranscriptSlice renders lines according to the effective view mode for ag:
+//   - "expanded": full thinking blocks, tool outputs, and peer bodies
+//   - "default": compact 1-line thinking/tool/status/peer headers + full Markdown answers
+//   - "minimalistic": collapses contiguous inner-chain (thinking/tool/peer/status) runs
+//     into a single Classic-Euler-style summary line (holding the active trailing run
+//     for live spinner rendering while the agent is still running).
 func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Context) {
 	if ctx == nil || len(lines) == 0 {
 		return
 	}
-	if m.viewMode != "minimalistic" {
+	if m.effectiveViewMode(ag) != "minimalistic" {
 		for _, ln := range lines {
 			m.commitTranscriptLine(ag, ln, ctx)
 		}
 		return
 	}
 
-	var statusCount, toolCount, peerCount int
+	var run tuiInnerRunStats
 	flushRun := func() {
-		if statusCount == 0 && toolCount == 0 && peerCount == 0 {
+		if run.empty() {
 			return
 		}
-		var parts []string
-		if toolCount == 1 {
-			parts = append(parts, "1 tool call")
-		} else if toolCount > 1 {
-			parts = append(parts, fmt.Sprintf("%d tool calls", toolCount))
-		}
-		if peerCount == 1 {
-			parts = append(parts, "1 peer msg")
-		} else if peerCount > 1 {
-			parts = append(parts, fmt.Sprintf("%d peer msgs", peerCount))
-		}
-		if statusCount == 1 {
-			parts = append(parts, "1 update")
-		} else if statusCount > 1 {
-			parts = append(parts, fmt.Sprintf("%d updates", statusCount))
-		}
-		summary := tuiIndentBlock(m.styles.headerMeta.Render("▸ " + strings.Join(parts, ", ")))
+		summary := tuiIndentBlock(m.styles.headerMeta.Render("▸ " + run.formatSummary(0)))
 		ctx.Commit(summary + "\n")
 		m.lastLineKind = "status"
-		statusCount, toolCount, peerCount = 0, 0, 0
+		run = tuiInnerRunStats{}
 	}
 
 	for _, ln := range lines {
 		if m.shouldHideDelegationPlumbing(ag, ln.Kind, strings.TrimSpace(ln.Text)) {
 			continue
 		}
-		switch ln.Kind {
-		case "status":
-			statusCount++
-		case "tool":
-			toolCount++
-		case "peer":
-			peerCount++
-		default:
-			flushRun()
-			m.commitTranscriptLine(ag, ln, ctx)
+		if tuiIsMinimalisticInnerKind(ln.Kind) {
+			run.add(ln)
+			continue
+		}
+		flushRun()
+		m.commitTranscriptLine(ag, ln, ctx)
+	}
+
+	// While an agent is actively running in minimalistic view, keep the trailing
+	// in-progress inner-chain run in the live spinner line rather than committing it early.
+	if tuiDefaultStatus(ag.Status) != "running" {
+		flushRun()
+	}
+}
+
+// renderMinimalisticLiveLine renders the Classic-Euler-style single live spinner line
+// for a running agent in minimalistic view:
+//
+//	⠋ Thought 2 times, Tool call 3 times · 9.1s, Currently Thinking: (...)
+func (m *ultraTUI) renderMinimalisticLiveLine(ag Agent) string {
+	var run tuiInnerRunStats
+	for i := len(ag.Transcript) - 1; i >= 0; i-- {
+		ln := ag.Transcript[i]
+		if m.shouldHideDelegationPlumbing(ag, ln.Kind, strings.TrimSpace(ln.Text)) {
+			continue
+		}
+		if !tuiIsMinimalisticInnerKind(ln.Kind) {
+			break
+		}
+		run.add(ln)
+	}
+
+	act := strings.TrimSpace(ag.LiveActivity)
+	if run.empty() && act == "" {
+		return ""
+	}
+	var text string
+	if !run.empty() {
+		text = run.formatSummary(now())
+	}
+	if act != "" {
+		if text != "" {
+			text += ", Currently " + act
+		} else {
+			text = "Currently " + act
 		}
 	}
-	flushRun()
+	cw := m.contentWidth()
+	avail := cw - 2
+	if avail < 10 {
+		avail = 10
+	}
+	return tuiIndentBlock(m.spinnerView() + " " + m.styles.headerMeta.Render(tuiTruncateCols(text, avail)))
 }
 
 func (m *ultraTUI) discoverActiveSkills(a Agent) []skills.Skill {

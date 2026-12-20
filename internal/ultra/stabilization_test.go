@@ -462,3 +462,109 @@ func TestSeniorShortHumanNameFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestSeniorMinimalisticDefaultAndThinkingVisibility(t *testing.T) {
+	t.Setenv("EULER_SETTINGS_FILE", filepath.Join(t.TempDir(), "settings.json"))
+	t.Setenv("EULER_THEMES_DIR", filepath.Join(t.TempDir(), "themes"))
+	t.Setenv("EULER_SKILLS_DIR", filepath.Join(t.TempDir(), "skills"))
+
+	baseAt := int64(1_700_000_000_000)
+	snap := Snapshot{
+		Project: t.TempDir(),
+		Agents: []Agent{
+			{
+				ID:     Leader,
+				Name:   Leader,
+				Role:   Leader,
+				Status: "idle",
+				Model:  DefaultModel,
+			},
+			{
+				ID:           "s-nova",
+				Name:         "Nova",
+				Role:         "senior",
+				Parent:       Leader,
+				Status:       "running",
+				Model:        DefaultModel,
+				LiveActivity: "Thinking: (checking auth flow in pi)",
+				Transcript: []Line{
+					{Kind: "thinking", Text: "for 1.2s\nInspecting /root/.pi", At: baseAt},
+					{Kind: "tool", Text: `bash("ls /root/.pi"): exit_code: 0`, At: baseAt + 1200},
+					{Kind: "thinking", Text: "for 2.0s\nReading auth.js", At: baseAt + 3200},
+					{Kind: "tool", Text: `bash("cat /root/.pi/auth.js"): exit_code: 0`, At: baseAt + 4200},
+				},
+			},
+		},
+	}
+
+	ui := newUltraTUI(func(_ context.Context, _ Request) (Snapshot, error) { return snap, nil })
+	ctx := termui.NewTestContext(120, 24)
+	ui.OnResize(120, 24, ctx)
+	ui.applySnapshot(snap, false, ctx)
+	_ = ctx.DrainCommitted()
+
+	// 1. Switch to Senior Nova -> defaults to minimalistic (NOT spamming 10 tool/thinking lines in scrollback),
+	//    showing a single live spinner line with Thought + Tool call counts + Currently Thinking!
+	ui.switchAgent("s-nova", ctx)
+	if got := ui.effectiveViewMode(snap.Agents[1]); got != "minimalistic" {
+		t.Fatalf("expected Senior default view mode = minimalistic, got %q", got)
+	}
+	committedRunning := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if strings.Contains(committedRunning, `bash("ls /root/.pi")`) {
+		t.Fatalf("expected Senior minimalistic view not to spam individual tool lines:\n%s", committedRunning)
+	}
+	liveView := xansi.Strip(ui.View())
+	for _, want := range []string{"Thought 2 times", "Tool call 2 times", "Currently Thinking: (checking auth flow in pi)"} {
+		if !strings.Contains(liveView, want) {
+			t.Fatalf("expected %q in running Senior minimalistic View:\n%s", want, liveView)
+		}
+	}
+
+	// 2. When Senior finishes with an assistant answer -> commits single ▸ summary line above the answer!
+	snap.Agents[1].Status = "completed"
+	snap.Agents[1].LiveActivity = ""
+	snap.Agents[1].Transcript = append(snap.Agents[1].Transcript, Line{
+		Kind: "assistant",
+		Text: "Pi enables Copilot login via OAuth device flow.",
+		At:   baseAt + 5000,
+	})
+	ui.applySnapshot(snap, false, ctx)
+	committedDone := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committedDone, "▸ Thought 2 times, Tool call 2 times") || !strings.Contains(committedDone, "Pi enables Copilot login") {
+		t.Fatalf("expected single collapsed summary line + final answer:\n%s", committedDone)
+	}
+
+	// 3. Interactive /views slider (no args) opens bottom horizontal slider like Classic Euler;
+	//    sliding right from minimalistic -> default and pressing Enter re-renders Nova in place.
+	ui.dispatchSlashCommand("/views", ctx)
+	if ui.mode != tuiModeViewPicker {
+		t.Fatalf("expected /views to open interactive view slider, got mode=%v", ui.mode)
+	}
+	sliderView := xansi.Strip(ui.View())
+	if !strings.Contains(sliderView, "Views · Nova") || !strings.Contains(sliderView, "minimalistic") || !strings.Contains(sliderView, "expanded") {
+		t.Fatalf("expected interactive /views slider rendered:\n%s", sliderView)
+	}
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if ui.mode != tuiModePrompt || ui.effectiveViewMode(snap.Agents[1]) != "default" {
+		t.Fatalf("expected slider Enter to switch Nova to default, mode=%v view=%q", ui.mode, ui.effectiveViewMode(snap.Agents[1]))
+	}
+	committedDefault := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committedDefault, "○ Thought for 1.2s") || !strings.Contains(committedDefault, `bash("ls /root/.pi")`) {
+		t.Fatalf("expected /views slider selection 'default' to show individual thinking and tool lines:\n%s", committedDefault)
+	}
+
+	// 4. Interactive /effort slider (no args) opens 6-stop effort slider and Esc closes cleanly.
+	ui.dispatchSlashCommand("/effort", ctx)
+	if ui.mode != tuiModeEffortPicker {
+		t.Fatalf("expected /effort to open interactive effort slider, got mode=%v", ui.mode)
+	}
+	effortView := xansi.Strip(ui.View())
+	if !strings.Contains(effortView, "Thinking Effort · Nova") || !strings.Contains(effortView, "xhigh") {
+		t.Fatalf("expected interactive /effort slider rendered:\n%s", effortView)
+	}
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyEsc}, ctx)
+	if ui.mode != tuiModePrompt {
+		t.Fatalf("expected Esc to close effort slider")
+	}
+}
