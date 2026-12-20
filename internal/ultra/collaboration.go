@@ -600,7 +600,7 @@ func collabDelegateLeader(ctx context.Context, e *Engine, a Agent, args collabDe
 			}
 			displayName := requestedSenior
 			if displayName == "" {
-				displayName = collabDeriveAgentName("senior", expertise, title)
+				displayName = collabPickShortSeniorName(st)
 			}
 			senior = &Agent{
 				ID:      newID(),
@@ -3250,6 +3250,37 @@ func collabOptionalRefSuffix(ref string) string {
 		return ""
 	}
 	return " ref=" + strings.TrimSpace(ref)
+}
+
+var collabSeniorShortNames = []string{
+	"Nova", "Iris", "Ravi", "Maya", "Kiran", "Leo", "Asha", "Zara",
+	"Owen", "Mira", "Arjun", "Nadia", "Theo", "Sora", "Vikram", "Elena",
+	"Liam", "Aria", "Dev", "Nora", "Sam", "Tara", "Ezra", "Ananya",
+	"Max", "Lina", "Rohan", "Chloe", "Omar", "Priya", "Finn", "Diya",
+}
+
+func collabPickShortSeniorName(st *State) string {
+	used := make(map[string]struct{})
+	if st != nil {
+		for _, ag := range st.Agents {
+			if ag != nil && strings.TrimSpace(ag.Name) != "" {
+				used[strings.ToLower(strings.TrimSpace(ag.Name))] = struct{}{}
+			}
+		}
+	}
+	for _, cand := range collabSeniorShortNames {
+		if _, exists := used[strings.ToLower(cand)]; !exists {
+			return cand
+		}
+	}
+	for n := 2; ; n++ {
+		for _, base := range collabSeniorShortNames {
+			cand := fmt.Sprintf("%s-%d", base, n)
+			if _, exists := used[strings.ToLower(cand)]; !exists {
+				return cand
+			}
+		}
+	}
 }
 
 func collabDeriveAgentName(role, expertise, title string) string {

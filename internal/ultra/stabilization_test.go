@@ -410,3 +410,55 @@ func TestSteerInterruptsMidToolBatchAndTUIEscPauseAndVersionWarning(t *testing.T
 		t.Fatalf("timed out waiting for Esc pause action")
 	}
 }
+
+func TestSeniorShortHumanNameFallback(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	ws := t.TempDir()
+	e, err := NewEngine(store, Policy{}, nil, ws)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	// Delegating twice without an explicit senior name assigns distinct short human names (not task slugs).
+	var names []string
+	for i, title := range []string{"Explain pi github-copilot login flow", "Explain pi anthropic subscription flow"} {
+		argsJSON, _ := json.Marshal(collabDelegateLeaderArgs{
+			Title:        title,
+			Instructions: "Explain concisely.",
+			Mode:         TaskModeQuick,
+			ReadOnly:     true,
+		})
+		if _, _, err := e.execute(context.Background(), Agent{ID: Leader, Role: Leader}, llm.ToolCall{
+			ID:       "del-auto-" + string(rune('1'+i)),
+			Function: llm.ToolCallFunction{Name: toolNameDelegate, Arguments: string(argsJSON)},
+		}); err != nil {
+			t.Fatalf("delegate %d: %v", i, err)
+		}
+	}
+
+	_ = store.View(func(st *State) error {
+		for _, a := range st.Agents {
+			if a.Role == "senior" {
+				names = append(names, a.Name)
+			}
+		}
+		return nil
+	})
+	if len(names) != 2 {
+		t.Fatalf("expected 2 seniors, got %v", names)
+	}
+	if names[0] == names[1] {
+		t.Fatalf("expected distinct senior names, got %v", names)
+	}
+	for _, n := range names {
+		if strings.HasPrefix(n, "senior-") || len(n) > 12 {
+			t.Fatalf("expected short human senior name, got %q", n)
+		}
+	}
+}

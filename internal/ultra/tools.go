@@ -262,7 +262,7 @@ func toolDefDelegateLeader() llm.Tool {
 					},
 					"senior": map[string]any{
 						"type":        "string",
-						"description": "Optional existing idle Senior ID/name to reuse, or a new display name for a newly created Senior.",
+						"description": "Short distinct human first name for a new Senior (e.g., 'Nova', 'Iris', 'Ravi', 'Maya'), or an existing idle Senior's name/ID to reuse. Omit only to let the router pick an idle Senior.",
 					},
 					"expertise": map[string]any{
 						"type":        "string",
