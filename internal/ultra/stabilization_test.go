@@ -1,0 +1,412 @@
+package ultra
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	xansi "github.com/charmbracelet/x/ansi"
+
+	"euler/internal/llm"
+	"euler/internal/termui"
+)
+
+func TestControlAgentRecursivePauseResumeAndScoping(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	ws := t.TempDir()
+	e, err := NewEngine(store, Policy{}, nil, ws)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	if err := store.Update(func(st *State) error {
+		st.Tasks["t-iris"] = &Task{ID: "t-iris", Title: "Check containers", Owner: "s-iris", Project: ws, Status: "running", Mode: TaskModeQuick, Members: []string{"s-iris", "j-iris"}}
+		st.Tasks["t-nova"] = &Task{ID: "t-nova", Title: "Check pi login", Owner: "s-nova", Project: ws, Status: "running", Mode: TaskModeQuick, Members: []string{"s-nova"}}
+		st.Agents["s-iris"] = &Agent{ID: "s-iris", Name: "Iris", Role: "senior", Parent: Leader, TaskID: "t-iris", Status: "running", Project: ws, Path: ws}
+		st.Agents["j-iris"] = &Agent{ID: "j-iris", Name: "Iris-Jr", Role: "junior", Parent: "s-iris", TaskID: "t-iris", Status: "running", Project: ws, Path: ws}
+		st.Agents["s-nova"] = &Agent{ID: "s-nova", Name: "Nova", Role: "senior", Parent: Leader, TaskID: "t-nova", Status: "running", Project: ws, Path: ws}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	// 1. Senior cannot control "all", Leader, or another Senior.
+	for _, badTarget := range []string{"all", Leader, "Nova"} {
+		_, _, err := e.execute(context.Background(), Agent{ID: "s-iris", Role: "senior"}, llm.ToolCall{
+			ID: "c-bad",
+			Function: llm.ToolCallFunction{
+				Name:      toolNameControlAgent,
+				Arguments: `{"action":"pause","target":"` + badTarget + `"}`,
+			},
+		})
+		if err == nil {
+			t.Fatalf("expected senior control_agent(%q) to fail", badTarget)
+		}
+	}
+
+	// 2. Leader pauses Iris by display name -> recursively pauses Iris AND Iris-Jr, and marks t-iris paused (NOT completed).
+	res, suspend, err := e.execute(context.Background(), Agent{ID: Leader, Role: Leader}, llm.ToolCall{
+		ID: "c-pause-iris",
+		Function: llm.ToolCallFunction{
+			Name:      toolNameControlAgent,
+			Arguments: `{"action":"pause","target":"Iris"}`,
+		},
+	})
+	if err != nil || suspend {
+		t.Fatalf("leader control_agent pause Iris: err=%v suspend=%v", err, suspend)
+	}
+	if !strings.Contains(res, "Iris (paused)") {
+		t.Fatalf("expected confirmed pause response, got: %s", res)
+	}
+	_ = store.View(func(st *State) error {
+		if st.Agents["s-iris"].Status != "paused" || st.Agents["j-iris"].Status != "paused" {
+			t.Fatalf("expected Iris and Iris-Jr paused, got iris=%q jr=%q", st.Agents["s-iris"].Status, st.Agents["j-iris"].Status)
+		}
+		if st.Tasks["t-iris"].Status != "paused" {
+			t.Fatalf("expected t-iris status=paused, got %q", st.Tasks["t-iris"].Status)
+		}
+		if st.Agents["s-nova"].Status != "running" {
+			t.Fatalf("expected Nova untouched, got %q", st.Agents["s-nova"].Status)
+		}
+		return nil
+	})
+
+	// 3. Leader pauses "all" -> Nova also paused.
+	if _, _, err := e.execute(context.Background(), Agent{ID: Leader, Role: Leader}, llm.ToolCall{
+		ID: "c-pause-all",
+		Function: llm.ToolCallFunction{
+			Name:      toolNameControlAgent,
+			Arguments: `{"action":"pause","target":"all"}`,
+		},
+	}); err != nil {
+		t.Fatalf("pause all: %v", err)
+	}
+	_ = store.View(func(st *State) error {
+		if st.Agents["s-nova"].Status != "paused" {
+			t.Fatalf("expected Nova paused after pause all, got %q", st.Agents["s-nova"].Status)
+		}
+		return nil
+	})
+
+	// 4. Leader resumes "all" -> paused agents leave paused state.
+	if _, _, err := e.execute(context.Background(), Agent{ID: Leader, Role: Leader}, llm.ToolCall{
+		ID: "c-resume-all",
+		Function: llm.ToolCallFunction{
+			Name:      toolNameControlAgent,
+			Arguments: `{"action":"resume","target":"all"}`,
+		},
+	}); err != nil {
+		t.Fatalf("resume all: %v", err)
+	}
+	_ = store.View(func(st *State) error {
+		for _, id := range []string{"s-iris", "j-iris", "s-nova"} {
+			if st.Agents[id].Status == "paused" {
+				t.Fatalf("expected %s resumed, still paused", id)
+			}
+		}
+		return nil
+	})
+}
+
+func TestSharedReadLeasesConcurrentAndWriteExclusive(t *testing.T) {
+	ws := t.TempDir()
+	e, store := testNewShellEngine(t, Policy{})
+	testSeedAgentAndTask(t, store,
+		&Agent{ID: "sen-r1", Role: "senior", Status: "running", TaskID: "t-r1", Path: ws},
+		&Task{ID: "t-r1", Title: "read-1", Status: "running", ReadOnly: true, Mode: TaskModeQuick},
+	)
+	testSeedAgentAndTask(t, store,
+		&Agent{ID: "sen-r2", Role: "senior", Status: "running", TaskID: "t-r2", Path: ws},
+		&Task{ID: "t-r2", Title: "read-2", Status: "running", ReadOnly: true, Mode: TaskModeQuick},
+	)
+	testSeedAgentAndTask(t, store,
+		&Agent{ID: "sen-w1", Role: "senior", Status: "running", TaskID: "t-w1", Path: ws},
+		&Task{ID: "t-w1", Title: "write-1", Status: "running", ReadOnly: false, Mode: TaskModeStandard},
+	)
+
+	// 1. Two READONLY agents on the exact same workspace run concurrently without waiting!
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = e.shell(context.Background(), Agent{ID: "sen-r1"}, "sleep 0.25 && echo r1")
+	}()
+	go func() {
+		defer wg.Done()
+		_, errs[1] = e.shell(context.Background(), Agent{ID: "sen-r2"}, "sleep 0.25 && echo r2")
+	}()
+	wg.Wait()
+	elapsed := time.Since(start)
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("concurrent read bash failed: err0=%v err1=%v", errs[0], errs[1])
+	}
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("expected concurrent read leases to overlap (~250ms), took %v (serialized!)", elapsed)
+	}
+
+	// 2. Write lease conflicts with active read lease (serialized).
+	readLease, err := leaseAcquire(context.Background(), store, leaseSpec{
+		Owner: "sen-r1",
+		Job:   "job-read-hold",
+		Mode:  LeaseModeRead,
+		Paths: []string{ws},
+	})
+	if err != nil {
+		t.Fatalf("acquire read lease: %v", err)
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	if _, err := leaseAcquire(writeCtx, store, leaseSpec{
+		Owner: "sen-w1",
+		Job:   "job-write-wait",
+		Mode:  LeaseModeWrite,
+		Paths: []string{ws},
+	}); err == nil {
+		t.Fatalf("expected write lease to conflict with active read lease")
+	}
+	if err := readLease.release(); err != nil {
+		t.Fatalf("release read lease: %v", err)
+	}
+}
+
+func TestShellStripsSensitiveAPITokensFromLocalEnv(t *testing.T) {
+	t.Setenv("DEEPSEEK_API_KEY", "sk-canary-deepseek-value")
+	t.Setenv("OPENCODE_API_KEY", "oc-canary-opencode-value")
+	t.Setenv("GITHUB_TOKEN", "gh-canary-token-value")
+	t.Setenv("EULER_NORMAL_TEST_VAR", "keep-me")
+
+	ws := t.TempDir()
+	e, store := testNewShellEngine(t, Policy{})
+	testSeedAgentAndTask(t, store,
+		&Agent{ID: "sen-sec", Role: "senior", Status: "running", TaskID: "t-sec", Path: ws},
+		&Task{ID: "t-sec", Title: "env-check", Status: "running", ReadOnly: true},
+	)
+
+	out, err := e.shell(context.Background(), Agent{ID: "sen-sec"}, "env")
+	if err != nil {
+		t.Fatalf("shell env: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "EULER_NORMAL_TEST_VAR=keep-me") {
+		t.Fatalf("expected normal env var preserved:\n%s", out)
+	}
+	for _, secret := range []string{"sk-canary-deepseek-value", "oc-canary-opencode-value", "gh-canary-token-value"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("sensitive token %q leaked into local bash env", secret)
+		}
+	}
+}
+
+func TestQuickModeOptionalCriteriaAndSoftBudgetNudge(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	ws := t.TempDir()
+	e, err := NewEngine(store, Policy{}, nil, ws)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	// Leader delegates a quick task WITHOUT criteria -> succeeds and persists Mode="quick".
+	argsJSON, _ := json.Marshal(collabDelegateLeaderArgs{
+		Title:        "Explain Copilot login in pi",
+		Instructions: "Briefly explain how GitHub Copilot login works in /root/.pi.",
+		Mode:         TaskModeQuick,
+		Senior:       "Nova",
+		ReadOnly:     true,
+	})
+	res, _, err := e.execute(context.Background(), Agent{ID: Leader, Role: Leader}, llm.ToolCall{
+		ID:       "del-quick",
+		Function: llm.ToolCallFunction{Name: toolNameDelegate, Arguments: string(argsJSON)},
+	})
+	if err != nil {
+		t.Fatalf("delegate quick without criteria failed: %v", err)
+	}
+	if !strings.Contains(res, "Nova") {
+		t.Fatalf("unexpected delegate response: %s", res)
+	}
+
+	var nova Agent
+	var taskID string
+	_ = store.View(func(st *State) error {
+		for _, a := range st.Agents {
+			if a.Name == "Nova" {
+				nova = *a
+				taskID = a.TaskID
+			}
+		}
+		if st.Tasks[taskID] == nil || st.Tasks[taskID].Mode != TaskModeQuick {
+			t.Fatalf("expected Task.Mode=quick, got %+v", st.Tasks[taskID])
+		}
+		return nil
+	})
+
+	// Below 10 tool calls -> no budget note.
+	if note := e.workerBudgetNote(nova); note != "" {
+		t.Fatalf("expected empty budget note below threshold, got %q", note)
+	}
+	// At 10 tool calls -> gentle wrap-up note emitted (no hard abort).
+	_ = store.Update(func(st *State) error {
+		st.Tasks[taskID].ToolCalls = 10
+		return nil
+	})
+	if note := e.workerBudgetNote(nova); !strings.Contains(note, "Soft budget note") || !strings.Contains(note, "10 tool calls") {
+		t.Fatalf("expected soft budget note at 10 calls, got %q", note)
+	}
+}
+
+func TestSteerInterruptsMidToolBatchAndTUIEscPauseAndVersionWarning(t *testing.T) {
+	// 1. High-priority Leader steer interrupts mid-tool batch cleanly.
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	tool1Entered := make(chan struct{})
+	releaseTool1 := make(chan struct{})
+	var tool2Runs atomic.Int32
+	var sawSteer atomic.Bool
+	var callNum atomic.Int32
+
+	planner := &engineTestPlanner{
+		chatFn: func(ctx context.Context, a Agent, sys string, tools []llm.Tool) (llm.Message, error) {
+			if callNum.Add(1) == 1 {
+				return llm.Message{
+					Role: "assistant",
+					ToolCalls: []llm.ToolCall{
+						{ID: "tc-1", Type: "function", Function: llm.ToolCallFunction{Name: "step1", Arguments: `{}`}},
+						{ID: "tc-2", Type: "function", Function: llm.ToolCallFunction{Name: "step2", Arguments: `{}`}},
+					},
+				}, nil
+			}
+			for _, m := range a.History {
+				if m.Role == "user" && strings.Contains(m.Content, "PIVOT_NOW") {
+					sawSteer.Store(true)
+				}
+			}
+			return llm.Message{Role: "assistant", Content: "steered ok"}, nil
+		},
+	}
+
+	e, err := NewEngine(store, Policy{}, planner, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	engineTestInstallNoopHooks(e)
+	e.workerExecuteFn = func(ctx context.Context, a Agent, call llm.ToolCall) (string, bool, error) {
+		if call.Function.Name == "step1" {
+			close(tool1Entered)
+			<-releaseTool1
+			return "step1-ok", false, nil
+		}
+		tool2Runs.Add(1)
+		return "step2-ok", false, nil
+	}
+	defer e.Close()
+
+	if _, err := e.Handle(context.Background(), Request{Op: "prompt", Text: "start"}); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+	<-tool1Entered
+
+	// Inject a Leader steer envelope while step1 is executing.
+	_ = store.Update(func(st *State) error {
+		a := st.Agents[Leader]
+		a.Inbox = append(a.Inbox, Envelope{ID: newID(), From: "leader", To: Leader, Kind: "steer", Text: "PIVOT_NOW", At: now()})
+		return nil
+	})
+	close(releaseTool1)
+
+	engineTestWaitFor(t, 3*time.Second, func() bool {
+		return sawSteer.Load() && engineTestAgentByID(t, store, Leader).Status == "idle"
+	})
+	if tool2Runs.Load() != 0 {
+		t.Fatalf("expected step2 to be skipped after mid-turn steer, got tool2Runs=%d", tool2Runs.Load())
+	}
+
+	// 2. TUI Esc pauses active agent, double-Esc pauses all, banner warns on daemon build mismatch,
+	//    and /context renders telemetry.
+	t.Setenv("EULER_SETTINGS_FILE", filepath.Join(t.TempDir(), "settings.json"))
+	t.Setenv("EULER_THEMES_DIR", filepath.Join(t.TempDir(), "themes"))
+	t.Setenv("EULER_SKILLS_DIR", filepath.Join(t.TempDir(), "skills"))
+
+	reqCh := make(chan Request, 4)
+	snap := Snapshot{
+		Project:       t.TempDir(),
+		DaemonVersion: "stale0000000",
+		DaemonPID:     4242,
+		Agents: []Agent{
+			{
+				ID:                Leader,
+				Name:              Leader,
+				Role:              Leader,
+				Status:            "idle",
+				Model:             DefaultModel,
+				Effort:            "high",
+				LLMCalls:          3,
+				ToolCalls:         5,
+				TotalInputTokens:  10000,
+				TotalOutputTokens: 500,
+				TotalCachedTokens: 8000,
+				InferenceMS:       1500,
+				ToolMS:            2200,
+				LeaseWaitMS:       400,
+			},
+			{
+				ID:     "s1",
+				Name:   "Iris",
+				Role:   "senior",
+				Status: "running",
+			},
+		},
+	}
+
+	ui := newUltraTUI(func(_ context.Context, req Request) (Snapshot, error) {
+		reqCh <- req
+		return snap, nil
+	})
+	ctx := termui.NewTestContext(110, 24)
+	ui.OnResize(110, 24, ctx)
+	ui.applySnapshot(snap, false, ctx)
+
+	banner := tuiOneLine(xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n")))
+	if !strings.Contains(banner, "older build") || !strings.Contains(banner, "euler ultra restart") {
+		t.Fatalf("expected daemon version mismatch warning in startup banner:\n%s", banner)
+	}
+
+	ui.dispatchSlashCommand("/context", ctx)
+	ctxOut := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{"Telemetry:", "3 llm", "5 tools", "cum cache 80%", "llm 1.5s", "tool 2.2s", "wait 0.4s"} {
+		if !strings.Contains(ctxOut, want) {
+			t.Fatalf("expected %q in /context telemetry:\n%s", want, ctxOut)
+		}
+	}
+
+	// Esc while focused on idle Leader with running Iris dispatches Op="pause", AgentID="all".
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyEsc}, ctx)
+	select {
+	case req := <-reqCh:
+		if req.Op != "pause" || req.AgentID != "all" {
+			t.Fatalf("expected Esc to pause all active workers, got %+v", req)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Esc pause action")
+	}
+}

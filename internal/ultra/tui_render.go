@@ -351,8 +351,14 @@ func (m *ultraTUI) renderStartupHeader(a Agent, task *Task) string {
 			metaParts = append(metaParts, "status: "+a.Status)
 		}
 		metaLine := tuiIndentBlock(m.styles.headerMeta.Width(cw).Render(strings.Join(metaParts, "  ·  ")))
-		hintLine := tuiIndentBlock(m.styles.headerMeta.Width(cw).Render("Type a prompt below (/agent-view, /skills, /model, /views, /questions, /help, /quit)."))
-		return strings.Join([]string{header, "", metaLine, hintLine}, "\n")
+		hintLine := tuiIndentBlock(m.styles.headerMeta.Width(cw).Render("Type a prompt below (/agent-view, /skills, /model, /views, /pause, /questions, /help, /quit · Esc pauses)."))
+		bannerLines := []string{header, "", metaLine, hintLine}
+		clientVer := BuildFingerprint()
+		if m.snap.DaemonVersion != "" && clientVer != "" && m.snap.DaemonVersion != clientVer {
+			warn := fmt.Sprintf("⚠ Daemon is running an older build (%s, pid %d vs client %s) — run 'euler ultra restart' to update.", m.snap.DaemonVersion, m.snap.DaemonPID, clientVer)
+			bannerLines = append(bannerLines, tuiIndentBlock(m.styles.warnBadge.Width(cw).Render(warn)))
+		}
+		return strings.Join(bannerLines, "\n")
 	}
 
 	title := tuiAgentLabel(a)

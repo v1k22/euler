@@ -377,7 +377,36 @@ func (m *ultraTUI) renderContextReport(ag Agent) string {
 	}
 	detailLine := m.styles.headerMeta.Width(cw).Render("Agent: " + strings.Join(detailParts, " · "))
 
-	return tuiIndentBlock(strings.Join([]string{header, meterLine, detailLine}, "\n"))
+	outLines := []string{header, meterLine, detailLine}
+	var telParts []string
+	if ag.LLMCalls > 0 {
+		telParts = append(telParts, fmt.Sprintf("%d llm", ag.LLMCalls))
+	}
+	if ag.ToolCalls > 0 {
+		telParts = append(telParts, fmt.Sprintf("%d tools", ag.ToolCalls))
+	}
+	if ag.TotalInputTokens > 0 {
+		cumHit := float64(ag.TotalCachedTokens) * 100.0 / float64(ag.TotalInputTokens)
+		telParts = append(telParts, fmt.Sprintf("cum cache %.0f%% (%s in / %s out)",
+			cumHit,
+			settings.FormatTokensCompact(ag.TotalInputTokens),
+			settings.FormatTokensCompact(ag.TotalOutputTokens),
+		))
+	}
+	if ag.InferenceMS > 0 {
+		telParts = append(telParts, fmt.Sprintf("llm %.1fs", float64(ag.InferenceMS)/1000.0))
+	}
+	if ag.ToolMS > 0 {
+		telParts = append(telParts, fmt.Sprintf("tool %.1fs", float64(ag.ToolMS)/1000.0))
+	}
+	if ag.LeaseWaitMS > 0 {
+		telParts = append(telParts, fmt.Sprintf("wait %.1fs", float64(ag.LeaseWaitMS)/1000.0))
+	}
+	if len(telParts) > 0 {
+		outLines = append(outLines, m.styles.headerMeta.Width(cw).Render("Telemetry: "+strings.Join(telParts, " · ")))
+	}
+
+	return tuiIndentBlock(strings.Join(outLines, "\n"))
 }
 
 // commitTranscriptSlice renders lines according to the active viewMode:

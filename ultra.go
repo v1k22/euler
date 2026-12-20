@@ -211,13 +211,17 @@ func runUltraCLIWithDeps(ctx context.Context, args []string, stdin io.Reader, st
 		return 1
 	}
 
-	call, _, alreadyRunning, err := ensureUltraDaemon(ctx, dir, cwd, opts.startup, deps)
+	call, initSnap, alreadyRunning, err := ensureUltraDaemon(ctx, dir, cwd, opts.startup, deps)
 	if err != nil {
 		fmt.Fprintf(stderr, "euler ultra: %v\n", err)
 		return 1
 	}
 	if alreadyRunning && opts.startup.hasAny() {
 		printAlreadyRunningFlagsNotice(stderr, opts.startup)
+	}
+	if clientVer := ultra.BuildFingerprint(); alreadyRunning && initSnap.DaemonVersion != "" && clientVer != "" && initSnap.DaemonVersion != clientVer {
+		fmt.Fprintf(stderr, "euler ultra: warning: running daemon build %s (pid %d) differs from client build %s — run 'euler ultra restart' to update.\n",
+			initSnap.DaemonVersion, initSnap.DaemonPID, clientVer)
 	}
 
 	if opts.cmd == "" {
@@ -1484,6 +1488,16 @@ func writeJSON(w io.Writer, v any) error {
 
 func printUltraStatus(w io.Writer, dir string, snap ultra.Snapshot) {
 	fmt.Fprintf(w, "Ultra daemon: running\n")
+	if snap.DaemonVersion != "" {
+		verLine := snap.DaemonVersion
+		if snap.DaemonPID > 0 {
+			verLine += fmt.Sprintf(" (pid %d)", snap.DaemonPID)
+		}
+		if clientVer := ultra.BuildFingerprint(); clientVer != "" && clientVer != snap.DaemonVersion {
+			verLine += fmt.Sprintf("  [OUTDATED vs client %s — run 'euler ultra restart']", clientVer)
+		}
+		fmt.Fprintf(w, "Daemon build: %s\n", verLine)
+	}
 	fmt.Fprintf(w, "Data dir:     %s\n", dir)
 	if snap.Project != "" {
 		fmt.Fprintf(w, "Project:      %s\n", snap.Project)

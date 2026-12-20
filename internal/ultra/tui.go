@@ -120,18 +120,18 @@ var tuiSlashCommands = []tuiSlashCommand{
 	},
 	{
 		name:        "/pause",
-		usage:       "[agent]",
-		description: "Pause the attached or specified agent",
+		usage:       "[agent|all]",
+		description: "Pause the attached agent, specified agent, or all active work",
 	},
 	{
 		name:        "/resume",
-		usage:       "[agent]",
-		description: "Resume the attached or specified agent",
+		usage:       "[agent|all]",
+		description: "Resume the attached agent, specified agent, or all paused work",
 	},
 	{
 		name:        "/cancel",
-		usage:       "[agent]",
-		description: "Cancel the attached or specified agent",
+		usage:       "[agent|all]",
+		description: "Cancel the attached agent, specified agent, or all active work",
 	},
 	{
 		name:        "/agents",
@@ -231,6 +231,7 @@ type ultraTUI struct {
 	histIdx        int
 	slashIdx       int
 	slashDismissed bool
+	lastEscAt      time.Time
 	pickerIdx      int
 
 	nextSeq         uint64
@@ -465,7 +466,9 @@ func (m *ultraTUI) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 	case termui.KeyEsc:
 		if len(m.slashSuggestions()) > 0 {
 			m.slashDismissed = true
+			return
 		}
+		m.handleEscPause(ctx)
 		return
 
 	case termui.KeyTab:
@@ -1155,16 +1158,50 @@ func tuiResolveQuestionAnswer(q Question, raw string) string {
 }
 
 func (m *ultraTUI) resolveTargetForControl(arg string) string {
-	if strings.TrimSpace(arg) == "" {
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" {
 		if m.activeAgent != "" {
 			return m.activeAgent
 		}
 		return Leader
 	}
-	if id, ok := m.resolveAgentArg(arg); ok {
+	if strings.EqualFold(trimmed, "all") {
+		return "all"
+	}
+	if id, ok := m.resolveAgentArg(trimmed); ok {
 		return id
 	}
-	return strings.TrimSpace(arg)
+	return trimmed
+}
+
+func (m *ultraTUI) handleEscPause(ctx *termui.Context) {
+	nowTime := time.Now()
+	doubleEsc := !m.lastEscAt.IsZero() && nowTime.Sub(m.lastEscAt) <= 750*time.Millisecond
+	m.lastEscAt = nowTime
+
+	hasActiveWorker := false
+	for _, a := range m.snap.Agents {
+		if a.ID != Leader && engineIsActiveStatus(a.Status) {
+			hasActiveWorker = true
+			break
+		}
+	}
+
+	if doubleEsc {
+		if hasActiveWorker {
+			m.dispatchAction(Request{Op: "pause", AgentID: "all"}, "Paused all active agents", ctx)
+		}
+		return
+	}
+
+	ag := m.activeAgentInfo(m.activeAgent)
+	if engineIsActiveStatus(ag.Status) {
+		m.dispatchAction(Request{Op: "pause", AgentID: ag.ID}, "Paused "+tuiAgentLabel(ag), ctx)
+		return
+	}
+	if m.activeAgent == Leader && hasActiveWorker {
+		m.dispatchAction(Request{Op: "pause", AgentID: "all"}, "Paused all active agents", ctx)
+	}
 }
 
 func (m *ultraTUI) resolveAgentArg(arg string) (string, bool) {

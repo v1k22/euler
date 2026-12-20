@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	shellMaxOutputBytes     = 64 * 1024
-	shellRemoteMaxJSONBytes = 4 * 1024 * 1024 // 4 MiB bounded JSON parse cap for remote CLI stdout
-	shellRemoteMaxErrBytes  = 64 * 1024       // 64 KiB bounded diagnostic stderr for remote CLI
+	shellMaxOutputBytes      = 64 * 1024
+	shellQuickMaxOutputBytes = 16 * 1024
+	shellRemoteMaxJSONBytes  = 4 * 1024 * 1024 // 4 MiB bounded JSON parse cap for remote CLI stdout
+	shellRemoteMaxErrBytes   = 64 * 1024       // 64 KiB bounded diagnostic stderr for remote CLI
 )
 
 // Test-overridable execution parameters (production defaults are bounded).
@@ -75,15 +76,37 @@ func (b *shellLimitedBuffer) snapshotBytes() ([]byte, bool) {
 	return out, b.truncated
 }
 
-func shellBuildRemoteEnv() []string {
+// shellChildEnv inherits the user's real environment (preserving HOME, ~/.ssh,
+// PATH, USER, SSH_AUTH_SOCK, etc.) while stripping LLM/API/Git tokens so child
+// commands do not accidentally leak credentials in env dumps.
+func shellChildEnv() []string {
+	stripPrefixes := []string{
+		"DEEPSEEK_API_KEY=",
+		"OPENCODE_API_KEY=",
+		"OPENAI_API_KEY=",
+		"ANTHROPIC_API_KEY=",
+		"GEMINI_API_KEY=",
+		"GITHUB_TOKEN=",
+		"GH_TOKEN=",
+	}
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "DEEPSEEK_API_KEY=") || strings.HasPrefix(kv, "OPENCODE_API_KEY=") {
-			continue
+		skip := false
+		for _, pref := range stripPrefixes {
+			if strings.HasPrefix(kv, pref) {
+				skip = true
+				break
+			}
 		}
-		env = append(env, kv)
+		if !skip {
+			env = append(env, kv)
+		}
 	}
 	return env
+}
+
+func shellBuildRemoteEnv() []string {
+	return shellChildEnv()
 }
 
 func shellPOSIXQuote(s string) string {
@@ -286,6 +309,7 @@ func (e *Engine) shell(ctx context.Context, a Agent, command string) (string, er
 type shellValidatedTarget struct {
 	agentID     string
 	taskID      string
+	taskMode    string
 	readOnly    bool
 	host        string
 	projectRoot string
@@ -392,6 +416,7 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 		return shellValidatedTarget{
 			agentID:  agentID,
 			taskID:   task.ID,
+			taskMode: task.Mode,
 			readOnly: task.ReadOnly,
 			host:     host,
 			workDir:  cleanRemote,
@@ -451,6 +476,7 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 	return shellValidatedTarget{
 		agentID:     agentID,
 		taskID:      task.ID,
+		taskMode:    task.Mode,
 		readOnly:    task.ReadOnly,
 		projectRoot: projectRoot,
 		workDir:     canonPath,
@@ -493,9 +519,14 @@ func shellExecute(ctx context.Context, store *Store, policy Policy, a Agent, com
 	}
 
 	jobID := "job-" + newID()
+	leaseMode := LeaseModeWrite
+	if target.readOnly {
+		leaseMode = LeaseModeRead
+	}
 	spec := leaseSpec{
 		Owner: target.agentID,
 		Job:   jobID,
+		Mode:  leaseMode,
 	}
 	if target.host != "" {
 		spec.Hosts = []string{target.host}
@@ -503,9 +534,18 @@ func shellExecute(ctx context.Context, store *Store, policy Policy, a Agent, com
 		spec.Paths = []string{target.workDir}
 	}
 
+	leaseStart := time.Now()
 	lease, err := leaseAcquire(ctx, store, spec)
 	if err != nil {
 		return "", err
+	}
+	if waitMS := time.Since(leaseStart).Milliseconds(); waitMS >= 5 {
+		_ = store.Update(func(st *State) error {
+			if ag := st.Agents[target.agentID]; ag != nil {
+				ag.LeaseWaitMS += waitMS
+			}
+			return nil
+		})
 	}
 
 	// Ensure lease is always released on pre-launch errors. Once launched,
@@ -549,10 +589,14 @@ func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidate
 
 	cmd := exec.Command(bashPath, "-c", command)
 	cmd.Dir = target.workDir
-	cmd.Env = os.Environ()
+	cmd.Env = shellChildEnv()
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 
-	outBuf := &shellLimitedBuffer{limit: shellMaxOutputBytes}
+	outputLimit := shellMaxOutputBytes
+	if target.taskMode == TaskModeQuick {
+		outputLimit = shellQuickMaxOutputBytes
+	}
+	outBuf := &shellLimitedBuffer{limit: outputLimit}
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
 

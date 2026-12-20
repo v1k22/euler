@@ -74,6 +74,14 @@ type storeAgentMeta struct {
 	LastCacheHitTokens int        `json:"last_cache_hit_tokens,omitempty"`
 	ContextTokens      int        `json:"context_tokens,omitempty"`
 	ContextWindow      int        `json:"context_window,omitempty"`
+	TotalInputTokens   int        `json:"total_input_tokens,omitempty"`
+	TotalOutputTokens  int        `json:"total_output_tokens,omitempty"`
+	TotalCachedTokens  int        `json:"total_cached_tokens,omitempty"`
+	LLMCalls           int        `json:"llm_calls,omitempty"`
+	ToolCalls          int        `json:"tool_calls,omitempty"`
+	InferenceMS        int64      `json:"inference_ms,omitempty"`
+	ToolMS             int64      `json:"tool_ms,omitempty"`
+	LeaseWaitMS        int64      `json:"lease_wait_ms,omitempty"`
 	Updated            int64      `json:"updated"`
 	Transcript         []Line     `json:"transcript,omitempty"`
 	Inbox              []Envelope `json:"inbox,omitempty"`
@@ -100,6 +108,14 @@ func (m storeAgentMeta) toAgent(history []llm.Message) *Agent {
 		LastCacheHitTokens: m.LastCacheHitTokens,
 		ContextTokens:      m.ContextTokens,
 		ContextWindow:      m.ContextWindow,
+		TotalInputTokens:   m.TotalInputTokens,
+		TotalOutputTokens:  m.TotalOutputTokens,
+		TotalCachedTokens:  m.TotalCachedTokens,
+		LLMCalls:           m.LLMCalls,
+		ToolCalls:          m.ToolCalls,
+		InferenceMS:        m.InferenceMS,
+		ToolMS:             m.ToolMS,
+		LeaseWaitMS:        m.LeaseWaitMS,
 		Updated:            m.Updated,
 		History:            history,
 		Transcript:         m.Transcript,
@@ -133,6 +149,14 @@ func (m storeAgentMeta) toPublicAgent() Agent {
 		LastCacheHitTokens: m.LastCacheHitTokens,
 		ContextTokens:      m.ContextTokens,
 		ContextWindow:      m.ContextWindow,
+		TotalInputTokens:   m.TotalInputTokens,
+		TotalOutputTokens:  m.TotalOutputTokens,
+		TotalCachedTokens:  m.TotalCachedTokens,
+		LLMCalls:           m.LLMCalls,
+		ToolCalls:          m.ToolCalls,
+		InferenceMS:        m.InferenceMS,
+		ToolMS:             m.ToolMS,
+		LeaseWaitMS:        m.LeaseWaitMS,
 		Updated:            m.Updated,
 		Transcript:         transcript,
 	}
@@ -162,6 +186,14 @@ func storeMetaFromAgent(key string, a *Agent) storeAgentMeta {
 		LastCacheHitTokens: a.LastCacheHitTokens,
 		ContextTokens:      a.ContextTokens,
 		ContextWindow:      a.ContextWindow,
+		TotalInputTokens:   a.TotalInputTokens,
+		TotalOutputTokens:  a.TotalOutputTokens,
+		TotalCachedTokens:  a.TotalCachedTokens,
+		LLMCalls:           a.LLMCalls,
+		ToolCalls:          a.ToolCalls,
+		InferenceMS:        a.InferenceMS,
+		ToolMS:             a.ToolMS,
+		LeaseWaitMS:        a.LeaseWaitMS,
 		Updated:            a.Updated,
 		Transcript:         a.Transcript,
 		Inbox:              a.Inbox,
@@ -462,6 +494,8 @@ func (s *Store) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	snap.DaemonVersion = BuildFingerprint()
+	snap.DaemonPID = os.Getpid()
 	return snap, nil
 }
 

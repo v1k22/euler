@@ -32,13 +32,20 @@ type collabBashArgs struct {
 type collabDelegateLeaderArgs struct {
 	Title        string `json:"title"`
 	Instructions string `json:"instructions"`
-	Criteria     string `json:"criteria"`
+	Mode         string `json:"mode,omitempty"`
+	Criteria     string `json:"criteria,omitempty"`
 	Senior       string `json:"senior,omitempty"`
 	Expertise    string `json:"expertise,omitempty"`
 	Project      string `json:"project,omitempty"`
 	Path         string `json:"path,omitempty"`
 	Host         string `json:"host,omitempty"`
 	ReadOnly     bool   `json:"read_only,omitempty"`
+}
+
+type collabControlAgentArgs struct {
+	Action string `json:"action"`
+	Target string `json:"target"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type collabDelegateSeniorArgs struct {
@@ -351,13 +358,13 @@ func (e *Engine) finish(a Agent, answer string) error {
 					collabHasEnvelopeSinceLastDelegate(st, cur.ID, collabSeniorParentID(cur), task.ID, "handoff")
 
 				task.Status = "completed"
-				if trimmedAnswer != "" {
+				if trimmedAnswer != "" && (!alreadyCompleted || strings.TrimSpace(task.Report) == "") {
 					task.Report = trimmedAnswer
 				}
 				if task.Handoffs == nil {
 					task.Handoffs = make(map[string]string)
 				}
-				if trimmedAnswer != "" {
+				if trimmedAnswer != "" && (!alreadyCompleted || strings.TrimSpace(task.Handoffs[cur.ID]) == "") {
 					task.Handoffs[cur.ID] = trimmedAnswer
 				}
 				cur.Status = "completed"
@@ -460,6 +467,7 @@ func collabDelegateLeader(ctx context.Context, e *Engine, a Agent, args collabDe
 	title := strings.TrimSpace(args.Title)
 	instructions := strings.TrimSpace(args.Instructions)
 	criteria := strings.TrimSpace(args.Criteria)
+	taskMode := collabNormalizeTaskMode(args.Mode)
 	if title == "" {
 		return "", errors.New("delegate requires a non-empty title")
 	}
@@ -467,7 +475,11 @@ func collabDelegateLeader(ctx context.Context, e *Engine, a Agent, args collabDe
 		return "", errors.New("delegate requires non-empty instructions")
 	}
 	if criteria == "" {
-		return "", errors.New("delegate requires concrete acceptance criteria")
+		if taskMode == TaskModeQuick {
+			criteria = "Answer the user's question concisely and accurately."
+		} else {
+			criteria = "Complete the requested work and report the key result concisely."
+		}
 	}
 
 	requestedSenior := strings.TrimSpace(args.Senior)
@@ -608,6 +620,7 @@ func collabDelegateLeader(ctx context.Context, e *Engine, a Agent, args collabDe
 			Owner:    senior.ID,
 			Project:  targetProject,
 			Status:   "queued",
+			Mode:     taskMode,
 			Criteria: criteria,
 			ReadOnly: readOnly,
 			Started:  ts,
@@ -2390,6 +2403,9 @@ func collabFormatDelegationEnvelope(from, to *Agent, task *Task, title, expertis
 		instrDisplayName(*to), collabEffectiveRole(*to), to.ID)
 	if task != nil {
 		fmt.Fprintf(&b, "Task: %s (%s)\n", task.ID, task.Title)
+		if task.Mode != "" {
+			fmt.Fprintf(&b, "Execution Mode: %s\n", task.Mode)
+		}
 	}
 	if title != "" && (task == nil || task.Title != title) {
 		fmt.Fprintf(&b, "Assignment: %s\n", title)
@@ -3265,4 +3281,89 @@ func collabDeriveAgentName(role, expertise, title string) string {
 		return slug
 	}
 	return role + "-" + slug
+}
+
+func collabNormalizeTaskMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case TaskModeQuick:
+		return TaskModeQuick
+	case TaskModeDeep:
+		return TaskModeDeep
+	default:
+		return TaskModeStandard
+	}
+}
+
+func collabControlAgent(e *Engine, a Agent, args collabControlAgentArgs) (string, error) {
+	if e == nil || e.store == nil {
+		return "", errors.New("ultra engine store is nil")
+	}
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	switch action {
+	case "pause", "resume", "cancel":
+	default:
+		return "", fmt.Errorf("invalid control_agent action %q (allowed: pause, resume, cancel)", args.Action)
+	}
+	target := strings.TrimSpace(args.Target)
+	if target == "" {
+		return "", errors.New("control_agent target is required (agent name, ID, or 'all')")
+	}
+
+	role := collabEffectiveRole(a)
+	if role == "senior" {
+		if strings.EqualFold(target, "all") || strings.EqualFold(target, Leader) {
+			return "", errors.New("seniors may only control their own delegated juniors, not 'all' or leader")
+		}
+		var resolvedID string
+		if err := e.store.View(func(st *State) error {
+			id, err := engineResolveAgentRef(st, target)
+			if err != nil {
+				return err
+			}
+			tAg := st.Agents[id]
+			if tAg == nil || tAg.Parent != a.ID {
+				return fmt.Errorf("senior %s may only control its own direct juniors (target %q has parent %q)", instrDisplayName(a), target, tAg.Parent)
+			}
+			resolvedID = id
+			return nil
+		}); err != nil {
+			return "", err
+		}
+		target = resolvedID
+	}
+
+	req := Request{
+		Op:      action,
+		AgentID: target,
+		Text:    strings.TrimSpace(args.Reason),
+	}
+	var (
+		snap Snapshot
+		err  error
+	)
+	switch action {
+	case "pause":
+		snap, err = e.engineHandlePause(req)
+	case "resume":
+		snap, err = e.engineHandleResume(req)
+	case "cancel":
+		snap, err = e.engineHandleCancel(req)
+	}
+	if err != nil {
+		return "", err
+	}
+
+	var statuses []string
+	for _, ag := range snap.Agents {
+		if ag.ID == Leader && strings.EqualFold(target, "all") {
+			continue
+		}
+		if strings.EqualFold(target, "all") || ag.ID == target || strings.EqualFold(ag.Name, target) {
+			statuses = append(statuses, fmt.Sprintf("%s (%s)", instrDisplayName(ag), ag.Status))
+		}
+	}
+	if len(statuses) == 0 {
+		return fmt.Sprintf("Control action %s completed for %q (no matching active agents).", action, target), nil
+	}
+	return fmt.Sprintf("Control action %s confirmed: %s.", action, strings.Join(statuses, ", ")), nil
 }

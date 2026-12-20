@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"euler/internal/llm"
 )
@@ -13,12 +14,18 @@ import (
 type workerSlot struct {
 	running    bool
 	dirty      bool
+	done       chan struct{}
 	runCancel  context.CancelFunc
 	chatCancel context.CancelFunc
 }
 
 func (e *Engine) workerLoop(id string, slot *workerSlot) {
 	defer e.engineWG.Done()
+	defer func() {
+		if slot.done != nil {
+			close(slot.done)
+		}
+	}()
 
 	for {
 		e.engineMu.Lock()
@@ -224,6 +231,7 @@ func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSl
 		chatAgent := e.workerAttachEphemeralState(a)
 
 		liveGen := e.live.begin(id)
+		chatStart := time.Now()
 		reply, chatErr := e.planner.Chat(chatCtx, chatAgent, sys, toolDefs, func(delta string) {
 			if delta == "" {
 				return
@@ -233,6 +241,9 @@ func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSl
 		e.live.clearIfGen(id, liveGen)
 		e.workerSetChatCancel(slot, nil)
 		chatCancel()
+		if chatErr == nil {
+			e.engineRecordTelemetry(id, time.Since(chatStart).Milliseconds(), 0, 0, 0)
+		}
 
 		if chatErr != nil {
 			if e.workerShouldAbortAfterCancel(id, runCtx) {
@@ -438,11 +449,14 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 		} else if args := strings.TrimSpace(call.Function.Arguments); args != "" && !json.Valid([]byte(args)) {
 			res = "error: invalid JSON tool arguments"
 		} else {
+			toolStart := time.Now()
 			res, suspend, execErr = e.workerExecute(runCtx, a, call)
+			toolMS := time.Since(toolStart).Milliseconds()
 			if runCtx.Err() != nil {
 				// Cancelled or engine shutting down mid-tool: do not overwrite cancel or checkpoint uncertain partial state.
 				return false
 			}
+			e.engineRecordTelemetry(id, 0, toolMS, 0, 1)
 			if execErr != nil {
 				if strings.TrimSpace(res) != "" {
 					res = res + "\nerror: " + execErr.Error()
@@ -481,7 +495,7 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 			suspended = true
 		} else if afterA.Status == "paused" {
 			pausedMidBatch = true
-		} else if engineInboxHasUserOrAnswer(afterA.Inbox) && !suspended {
+		} else if workerInboxHasHighPrioritySteer(afterA.Inbox) && !suspended {
 			steered = true
 		}
 	}
@@ -529,12 +543,13 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 			return nil
 		}
 
-		// Apply cooperative mid-turn user steering at the clean post-tool-output boundary.
-		// Non-user peer messages remain queued in Inbox for subsequent turns.
+		// Apply cooperative mid-turn steering (user prompts, answers, and Leader/Senior
+		// steer messages) at the clean post-tool-output boundary. Normal peer messages
+		// remain queued in Inbox for subsequent turns.
 		if len(a.Inbox) > 0 {
 			remaining := make([]Envelope, 0, len(a.Inbox))
 			for _, steerEnv := range a.Inbox {
-				if steerEnv.Kind == "answer" || engineIsUserEnvelope(steerEnv) {
+				if workerIsHighPrioritySteer(steerEnv) {
 					workerApplyReadOnlySteering(st, a, steerEnv)
 					a.History = append(a.History, llm.Message{
 						Role:    "user",
@@ -610,7 +625,26 @@ func workerPickNextEnvelope(st *State, a *Agent) (int, bool) {
 		return -1, false
 	}
 
+	for i, env := range a.Inbox {
+		if env.Kind == "steer" {
+			return i, true
+		}
+	}
+
 	return 0, true
+}
+
+func workerIsHighPrioritySteer(env Envelope) bool {
+	return env.Kind == "answer" || env.Kind == "steer" || engineIsUserEnvelope(env)
+}
+
+func workerInboxHasHighPrioritySteer(inbox []Envelope) bool {
+	for _, env := range inbox {
+		if workerIsHighPrioritySteer(env) {
+			return true
+		}
+	}
+	return false
 }
 
 // workerApplyTaskBinding updates Agent.TaskID ONLY on explicit user assignments,
@@ -797,14 +831,57 @@ func (e *Engine) workerAttachEphemeralState(a Agent) Agent {
 		return a
 	}
 	dyn := e.dynamicContext(a)
-	if dyn == "" {
+	budgetNote := e.workerBudgetNote(a)
+	if dyn == "" && budgetNote == "" {
 		return a
 	}
 	cp := a
 	cp.History = append([]llm.Message(nil), a.History...)
 	last := &cp.History[len(cp.History)-1]
-	last.Content = strings.TrimRight(last.Content, "\n") + "\n\n<ultra_state>\n" + dyn + "\n</ultra_state>"
+	var suffix strings.Builder
+	if dyn != "" {
+		suffix.WriteString("\n\n<ultra_state>\n")
+		suffix.WriteString(dyn)
+		suffix.WriteString("\n</ultra_state>")
+	}
+	if budgetNote != "" {
+		suffix.WriteString("\n\n<budget_note>\n")
+		suffix.WriteString(budgetNote)
+		suffix.WriteString("\n</budget_note>")
+	}
+	last.Content = strings.TrimRight(last.Content, "\n") + suffix.String()
 	return cp
+}
+
+// workerBudgetNote emits an adaptive soft nudge (never a hard abort) when a
+// quick or standard task exceeds its target tool-call budget, preventing
+// runaway 70+ call investigations on simple questions.
+func (e *Engine) workerBudgetNote(a Agent) string {
+	if e == nil || e.store == nil || strings.TrimSpace(a.TaskID) == "" {
+		return ""
+	}
+	var (
+		mode      string
+		toolCalls int
+	)
+	_ = e.store.View(func(st *State) error {
+		if t := st.Tasks[a.TaskID]; t != nil {
+			mode = t.Mode
+			toolCalls = t.ToolCalls
+		}
+		return nil
+	})
+	switch mode {
+	case TaskModeQuick:
+		if toolCalls >= 10 {
+			return fmt.Sprintf("Soft budget note: this is a 'quick' task and %d tool calls have already run. Wrap up and deliver a concise direct answer with your current findings unless one final targeted command is strictly necessary.", toolCalls)
+		}
+	case TaskModeStandard:
+		if toolCalls >= 35 {
+			return fmt.Sprintf("Soft budget note: this 'standard' task has used %d tool calls. Reassess progress, avoid redundant commands, and consolidate toward finishing.", toolCalls)
+		}
+	}
+	return ""
 }
 
 func (e *Engine) workerTools(a Agent) []llm.Tool {

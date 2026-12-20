@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"euler/internal/llm"
 )
@@ -242,6 +243,7 @@ func (e *Engine) wake(id string) {
 	slot.dirty = true
 	if !slot.running {
 		slot.running = true
+		slot.done = make(chan struct{})
 		e.engineWG.Add(1)
 		go e.workerLoop(id, slot)
 	}
@@ -593,163 +595,331 @@ func (e *Engine) engineHandleAnswer(req Request) (Snapshot, error) {
 	return e.store.Snapshot()
 }
 
+func engineResolveAgentRef(st *State, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return Leader, nil
+	}
+	if st == nil || st.Agents == nil {
+		return "", fmt.Errorf("ultra engine: agent %q not found", ref)
+	}
+	if _, ok := st.Agents[ref]; ok {
+		return ref, nil
+	}
+	var matches []string
+	for id, a := range st.Agents {
+		if a == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(a.Name), ref) {
+			matches = append(matches, id)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("ultra engine: agent name %q is ambiguous (%s); use exact agent ID", ref, strings.Join(matches, ", "))
+	}
+	return "", fmt.Errorf("ultra engine: agent %q not found", ref)
+}
+
+func engineCollectSubtreeIDs(st *State, rootID string, includeSelf bool) []string {
+	if st == nil || st.Agents == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	var walk func(parentID string)
+	walk = func(parentID string) {
+		for id, a := range st.Agents {
+			if a == nil || a.Parent != parentID {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+			walk(id)
+		}
+	}
+	if includeSelf {
+		seen[rootID] = struct{}{}
+		out = append(out, rootID)
+	}
+	walk(rootID)
+	return out
+}
+
 func (e *Engine) engineHandlePause(req Request) (Snapshot, error) {
-	targetID := strings.TrimSpace(req.AgentID)
-	if targetID == "" {
-		targetID = Leader
+	rawTarget := strings.TrimSpace(req.AgentID)
+	if rawTarget == "" {
+		rawTarget = Leader
 	}
 
 	ts := now()
-	cancelChat := false
+	var cancelChatIDs []string
+	var pausedIDs []string
 
 	if err := e.store.Update(func(st *State) error {
 		engineEnsureStateMaps(st)
-		a := st.Agents[targetID]
-		if a == nil {
-			return fmt.Errorf("ultra engine: agent %q not found", targetID)
-		}
-		if engineIsTerminalStatus(a.Status) {
-			return fmt.Errorf("ultra engine: cannot pause agent %q in status %q", targetID, a.Status)
-		}
-		if a.Status == "paused" {
-			return nil
-		}
-		if a.Status == "running" {
-			cancelChat = true
-		}
-		a.Status = "paused"
-		a.Updated = ts
-		a.Transcript = append(a.Transcript, Line{
-			Kind: "status",
-			Text: "paused",
-			At:   ts,
-		})
-		if a.TaskID != "" {
-			if t := st.Tasks[a.TaskID]; t != nil && t.Owner == a.ID && (t.Status == "running" || t.Status == "queued") {
-				t.Status = "paused"
+
+		var targetIDs []string
+		isAll := strings.EqualFold(rawTarget, "all")
+		if isAll {
+			for id, a := range st.Agents {
+				if a == nil || id == Leader || engineIsTerminalStatus(a.Status) || a.Status == "paused" {
+					continue
+				}
+				targetIDs = append(targetIDs, id)
 			}
+		} else {
+			rootID, err := engineResolveAgentRef(st, rawTarget)
+			if err != nil {
+				return err
+			}
+			root := st.Agents[rootID]
+			if engineIsTerminalStatus(root.Status) {
+				return fmt.Errorf("ultra engine: cannot pause agent %q in status %q", rootID, root.Status)
+			}
+			// Pausing a Senior recursively pauses its active Junior descendants.
+			// Pausing Leader directly pauses Leader only (use "all" to pause workers).
+			if root.Role == "senior" {
+				targetIDs = engineCollectSubtreeIDs(st, rootID, true)
+			} else {
+				targetIDs = []string{rootID}
+			}
+		}
+
+		for _, id := range targetIDs {
+			a := st.Agents[id]
+			if a == nil || engineIsTerminalStatus(a.Status) || a.Status == "paused" {
+				continue
+			}
+			if a.Status == "running" || a.Status == "waiting_resource" {
+				cancelChatIDs = append(cancelChatIDs, id)
+			}
+			a.Status = "paused"
+			a.Updated = ts
+			a.Transcript = append(a.Transcript, Line{
+				Kind: "status",
+				Text: "paused",
+				At:   ts,
+			})
+			if a.TaskID != "" {
+				if t := st.Tasks[a.TaskID]; t != nil && t.Owner == a.ID && (t.Status == "running" || t.Status == "queued") {
+					t.Status = "paused"
+				}
+			}
+			pausedIDs = append(pausedIDs, id)
 		}
 		return nil
 	}); err != nil {
 		return Snapshot{}, err
 	}
 
-	e.live.clear(targetID)
-	if cancelChat {
-		// Cancel only an in-flight LLM call; let any running tool finish and checkpoint cleanly.
-		e.engineCancelWorker(targetID, true)
+	for _, id := range pausedIDs {
+		e.live.clear(id)
+	}
+	for _, id := range cancelChatIDs {
+		// Cancel in-flight LLM call; let any already-started tool checkpoint cleanly.
+		e.engineCancelWorker(id, true)
+	}
+	// Wake any agents blocked in waiting_resource so leaseAcquire observes "paused" immediately.
+	if len(pausedIDs) > 0 {
+		globalLeaseHub.broadcast(e.store)
 	}
 	return e.store.Snapshot()
 }
 
 func (e *Engine) engineHandleResume(req Request) (Snapshot, error) {
-	targetID := strings.TrimSpace(req.AgentID)
-	if targetID == "" {
-		targetID = Leader
+	rawTarget := strings.TrimSpace(req.AgentID)
+	if rawTarget == "" {
+		rawTarget = Leader
 	}
 
-	shouldWake := false
+	var wakeIDs []string
 	ts := now()
 
 	if err := e.store.Update(func(st *State) error {
 		engineEnsureStateMaps(st)
-		a := st.Agents[targetID]
-		if a == nil {
-			return fmt.Errorf("ultra engine: agent %q not found", targetID)
-		}
-		if engineIsTerminalStatus(a.Status) {
-			return fmt.Errorf("ultra engine: cannot resume agent %q in status %q", targetID, a.Status)
-		}
-		if a.Status != "paused" && a.Status != "recovery" {
-			return nil
-		}
-		if engineHasRecoveryLease(st, a.ID) || (a.Status == "recovery" && engineHasRetainedLease(st, a.ID)) {
-			return fmt.Errorf("ultra engine: agent %q has a retained recovery lease; reconcile or cancel before resuming", a.ID)
-		}
 
-		nextStatus, wake := engineRestoreStatus(st, a)
-		a.Status = nextStatus
-		a.Updated = ts
-		a.Transcript = append(a.Transcript, Line{
-			Kind: "status",
-			Text: "resumed",
-			At:   ts,
-		})
-		if a.TaskID != "" {
-			if t := st.Tasks[a.TaskID]; t != nil && t.Owner == a.ID && (t.Status == "paused" || t.Status == "recovery") {
-				if wake {
-					t.Status = "queued"
-				} else {
-					t.Status = nextStatus
+		var targetIDs []string
+		isAll := strings.EqualFold(rawTarget, "all")
+		if isAll {
+			for id, a := range st.Agents {
+				if a == nil || a.Status != "paused" {
+					continue
 				}
+				targetIDs = append(targetIDs, id)
+			}
+		} else {
+			rootID, err := engineResolveAgentRef(st, rawTarget)
+			if err != nil {
+				return err
+			}
+			root := st.Agents[rootID]
+			if engineIsTerminalStatus(root.Status) {
+				return fmt.Errorf("ultra engine: cannot resume agent %q in status %q", rootID, root.Status)
+			}
+			if root.Role == "senior" {
+				targetIDs = engineCollectSubtreeIDs(st, rootID, true)
+			} else {
+				targetIDs = []string{rootID}
 			}
 		}
-		shouldWake = wake
+
+		for _, id := range targetIDs {
+			a := st.Agents[id]
+			if a == nil || (a.Status != "paused" && a.Status != "recovery") {
+				continue
+			}
+			if engineHasRecoveryLease(st, a.ID) || (a.Status == "recovery" && engineHasRetainedLease(st, a.ID)) {
+				if isAll {
+					continue
+				}
+				return fmt.Errorf("ultra engine: agent %q has a retained recovery lease; reconcile or cancel before resuming", a.ID)
+			}
+
+			nextStatus, wake := engineRestoreStatus(st, a)
+			a.Status = nextStatus
+			a.Updated = ts
+			a.Transcript = append(a.Transcript, Line{
+				Kind: "status",
+				Text: "resumed",
+				At:   ts,
+			})
+			if a.TaskID != "" {
+				if t := st.Tasks[a.TaskID]; t != nil && t.Owner == a.ID && (t.Status == "paused" || t.Status == "recovery") {
+					if wake {
+						t.Status = "queued"
+					} else {
+						t.Status = nextStatus
+					}
+				}
+			}
+			if wake {
+				wakeIDs = append(wakeIDs, id)
+			}
+		}
 		return nil
 	}); err != nil {
 		return Snapshot{}, err
 	}
 
-	if shouldWake {
-		e.wake(targetID)
+	for _, id := range wakeIDs {
+		e.wake(id)
 	}
 	return e.store.Snapshot()
 }
 
 func (e *Engine) engineHandleCancel(req Request) (Snapshot, error) {
-	targetID := strings.TrimSpace(req.AgentID)
-	if targetID == "" {
-		targetID = Leader
+	rawTarget := strings.TrimSpace(req.AgentID)
+	if rawTarget == "" {
+		rawTarget = Leader
 	}
 
 	ts := now()
+	var cancelledIDs []string
 	if err := e.store.Update(func(st *State) error {
 		engineEnsureStateMaps(st)
-		a := st.Agents[targetID]
-		if a == nil {
-			return fmt.Errorf("ultra engine: agent %q not found", targetID)
-		}
 
-		a.Pending = nil
-		a.Inbox = nil
-		a.Status = "cancelled"
-		a.Updated = ts
-		a.Transcript = append(a.Transcript, Line{
-			Kind: "status",
-			Text: "cancelled",
-			At:   ts,
-		})
-
-		if a.TaskID != "" {
-			if t := st.Tasks[a.TaskID]; t != nil && t.Owner == a.ID && !engineIsTerminalStatus(t.Status) {
-				t.Status = "cancelled"
+		var targetIDs []string
+		if strings.EqualFold(rawTarget, "all") {
+			for id, a := range st.Agents {
+				if a == nil || id == Leader || engineIsTerminalStatus(a.Status) {
+					continue
+				}
+				targetIDs = append(targetIDs, id)
 			}
-			if a.Role == Leader {
-				a.TaskID = ""
+		} else {
+			rootID, err := engineResolveAgentRef(st, rawTarget)
+			if err != nil {
+				return err
+			}
+			root := st.Agents[rootID]
+			if root.Role == "senior" {
+				targetIDs = engineCollectSubtreeIDs(st, rootID, true)
+			} else {
+				targetIDs = []string{rootID}
 			}
 		}
 
-		// Close any unanswered questions from the cancelled agent.
-		for _, q := range st.Questions {
-			if q != nil && q.AgentID == a.ID && strings.TrimSpace(q.Answer) == "" {
-				q.Answer = "[cancelled]"
+		for _, id := range targetIDs {
+			a := st.Agents[id]
+			if a == nil {
+				continue
 			}
-		}
+			a.Pending = nil
+			a.Inbox = nil
+			a.Status = "cancelled"
+			a.Updated = ts
+			a.Transcript = append(a.Transcript, Line{
+				Kind: "status",
+				Text: "cancelled",
+				At:   ts,
+			})
 
-		// Release leases held by the cancelled agent.
-		for k, l := range st.Leases {
-			if l != nil && l.Owner == a.ID {
-				delete(st.Leases, k)
+			if a.TaskID != "" {
+				if t := st.Tasks[a.TaskID]; t != nil && t.Owner == a.ID && !engineIsTerminalStatus(t.Status) {
+					t.Status = "cancelled"
+				}
+				if a.Role == Leader {
+					a.TaskID = ""
+				}
 			}
-		}
 
+			for _, q := range st.Questions {
+				if q != nil && q.AgentID == a.ID && strings.TrimSpace(q.Answer) == "" {
+					q.Answer = "[cancelled]"
+				}
+			}
+			cancelledIDs = append(cancelledIDs, id)
+		}
 		return nil
 	}); err != nil {
 		return Snapshot{}, err
 	}
 
-	e.live.clear(targetID)
-	e.engineCancelWorker(targetID, false)
+	// Cancel running worker goroutines & subprocesses FIRST so they terminate
+	// and release leases cleanly before we sweep any remaining stale leases.
+	for _, id := range cancelledIDs {
+		e.live.clear(id)
+	}
+	globalLeaseHub.broadcast(e.store)
+	waitBudget := shellKillGrace + 500*time.Millisecond
+	for _, id := range cancelledIDs {
+		e.engineCancelWorkerAndWait(id, false, waitBudget)
+	}
+
+	// Safe lease cleanup: only remove leases with no live local process;
+	// quarantine any unconfirmed live PID or remote host lease into recovery.
+	if len(cancelledIDs) > 0 {
+		cancelSet := make(map[string]struct{}, len(cancelledIDs))
+		for _, id := range cancelledIDs {
+			cancelSet[id] = struct{}{}
+		}
+		_ = e.store.Update(func(st *State) error {
+			for k, l := range st.Leases {
+				if l == nil {
+					continue
+				}
+				if _, ok := cancelSet[l.Owner]; !ok {
+					continue
+				}
+				if l.PID > 0 && leaseProcessGroupAlive(l.PID) {
+					l.Status = leaseStatusRecovery
+					l.Updated = now()
+					continue
+				}
+				delete(st.Leases, k)
+			}
+			return nil
+		})
+		globalLeaseHub.broadcast(e.store)
+	}
+
 	e.engineMaybeEvict()
 	return e.store.Snapshot()
 }
@@ -903,10 +1073,16 @@ func (e *Engine) engineHandleGC() (Snapshot, error) {
 }
 
 func (e *Engine) engineCancelWorker(id string, chatOnly bool) {
+	e.engineCancelWorkerAndWait(id, chatOnly, 0)
+}
+
+func (e *Engine) engineCancelWorkerAndWait(id string, chatOnly bool, waitTimeout time.Duration) {
 	e.engineMu.Lock()
 	slot := e.engineWorkers[id]
 	var cancel context.CancelFunc
+	var done chan struct{}
 	if slot != nil {
+		done = slot.done
 		if chatOnly {
 			cancel = slot.chatCancel
 		} else {
@@ -916,6 +1092,12 @@ func (e *Engine) engineCancelWorker(id string, chatOnly bool) {
 	e.engineMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if !chatOnly && done != nil && waitTimeout > 0 {
+		select {
+		case <-done:
+		case <-time.After(waitTimeout):
+		}
 	}
 }
 
@@ -1232,6 +1414,22 @@ func (e *Engine) engineRecordUsage(agentID, _ string, u llm.Usage, costUSD float
 		if costUSD > 0 {
 			a.CostUSD += costUSD
 		}
+		a.LLMCalls++
+		if u.PromptTokens > 0 {
+			a.TotalInputTokens += u.PromptTokens
+			a.TotalCachedTokens += u.EffectiveCacheHitTokens()
+		}
+		if u.CompletionTokens > 0 {
+			a.TotalOutputTokens += u.CompletionTokens
+		}
+		if a.TaskID != "" {
+			if t := st.Tasks[a.TaskID]; t != nil {
+				if costUSD > 0 {
+					t.CostUSD += costUSD
+				}
+				t.LLMCalls++
+			}
+		}
 		if isMainChat {
 			if u.TotalTokens > 0 {
 				a.ContextTokens = u.TotalTokens
@@ -1244,6 +1442,43 @@ func (e *Engine) engineRecordUsage(agentID, _ string, u llm.Usage, costUSD float
 			}
 			if ctxWindow > 0 {
 				a.ContextWindow = ctxWindow
+			}
+		}
+		return nil
+	})
+}
+
+func (e *Engine) engineRecordTelemetry(agentID string, inferenceMS, toolMS, leaseWaitMS int64, toolDelta int) {
+	if e == nil || e.store == nil || e.engineIsClosed() {
+		return
+	}
+	if inferenceMS <= 0 && toolMS <= 0 && leaseWaitMS <= 0 && toolDelta <= 0 {
+		return
+	}
+	id := strings.TrimSpace(agentID)
+	if id == "" {
+		return
+	}
+	_ = e.store.Update(func(st *State) error {
+		a := st.Agents[id]
+		if a == nil {
+			return nil
+		}
+		if inferenceMS > 0 {
+			a.InferenceMS += inferenceMS
+		}
+		if toolMS > 0 {
+			a.ToolMS += toolMS
+		}
+		if leaseWaitMS > 0 {
+			a.LeaseWaitMS += leaseWaitMS
+		}
+		if toolDelta > 0 {
+			a.ToolCalls += toolDelta
+			if a.TaskID != "" {
+				if t := st.Tasks[a.TaskID]; t != nil {
+					t.ToolCalls += toolDelta
+				}
 			}
 		}
 		return nil

@@ -20,6 +20,7 @@ const (
 	toolNameAskUser       = "ask_user"
 	toolNameMemoryPublish = "memory_publish"
 	toolNameMemorySearch  = "memory_search"
+	toolNameControlAgent  = "control_agent"
 )
 
 // tools returns the role-scoped tool schemas exposed to an agent.
@@ -30,6 +31,7 @@ func (e *Engine) tools(a Agent) []llm.Tool {
 	case Leader:
 		return []llm.Tool{
 			toolDefDelegateLeader(),
+			toolDefControlAgent(),
 			toolDefSendPeer(),
 			toolDefBoardPublish(),
 			toolDefBoardRead(),
@@ -41,6 +43,7 @@ func (e *Engine) tools(a Agent) []llm.Tool {
 		return []llm.Tool{
 			toolDefBash(),
 			toolDefDelegateSenior(),
+			toolDefControlAgent(),
 			toolDefSendPeer(),
 			toolDefBoardPublish(),
 			toolDefBoardRead(),
@@ -184,6 +187,17 @@ func (e *Engine) execute(ctx context.Context, a Agent, call llm.ToolCall) (resul
 		res, err := collabMemorySearch(e, fresh, args)
 		return res, false, err
 
+	case toolNameControlAgent:
+		if role != Leader && role != "senior" {
+			return "", false, fmt.Errorf("role %q cannot control other agents", role)
+		}
+		var args collabControlAgentArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid control_agent arguments: %w", err)
+		}
+		res, err := collabControlAgent(e, fresh, args)
+		return res, false, err
+
 	default:
 		return "", false, fmt.Errorf("unknown tool %q", name)
 	}
@@ -235,11 +249,16 @@ func toolDefDelegateLeader() llm.Tool {
 					},
 					"instructions": map[string]any{
 						"type":        "string",
-						"description": "Full explicit task instructions, deliverables, relevant skill references, and user constraints.",
+						"description": "Preserve the user's original request concisely; add only essential context (workspace/host/constraints). Do NOT expand scope or prescribe exhaustive investigation checklists.",
+					},
+					"mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{TaskModeQuick, TaskModeStandard, TaskModeDeep},
+						"description": "Execution mode: 'quick' for simple questions/lookups/explanations (concise direct answer, no Juniors or board ceremony), 'standard' for focused coding/debugging/extraction (default), 'deep' for complex multi-agent research/engineering.",
 					},
 					"criteria": map[string]any{
 						"type":        "string",
-						"description": "Concrete acceptance criteria defining when the Group/Task is complete.",
+						"description": "Optional brief completion criteria (keep concise; omit or 1 line for quick questions).",
 					},
 					"senior": map[string]any{
 						"type":        "string",
@@ -263,10 +282,39 @@ func toolDefDelegateLeader() llm.Tool {
 					},
 					"read_only": map[string]any{
 						"type":        "boolean",
-						"description": "Optional. Set true to enforce READONLY mode on this Group. Automatically true if Leader's active task is READONLY.",
+						"description": "Optional. Set true for read-only inspection/analysis (enables concurrent read leases and instructs the Senior not to mutate files or remote state).",
 					},
 				},
-				"required": []string{"title", "instructions", "criteria"},
+				"required": []string{"title", "instructions"},
+			},
+		},
+	}
+}
+
+func toolDefControlAgent() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameControlAgent,
+			Description: "Directly pause, resume, or cancel an active agent (and its descendants) at the runtime control plane. ALWAYS use this instead of send_peer when the user asks to pause, stop, resume, or cancel work.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"pause", "resume", "cancel"},
+						"description": "Control operation to execute immediately at the runtime layer.",
+					},
+					"target": map[string]any{
+						"type":        "string",
+						"description": "Target agent name (e.g., 'Iris'), agent ID, or 'all' (for Leader to control all active Seniors & Juniors).",
+					},
+					"reason": map[string]any{
+						"type":        "string",
+						"description": "Optional short reason recorded with the control action.",
+					},
+				},
+				"required": []string{"action", "target"},
 			},
 		},
 	}

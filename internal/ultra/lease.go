@@ -46,6 +46,7 @@ func (e *leaseRecoveryError) Unwrap() error {
 type leaseSpec struct {
 	Owner string
 	Job   string
+	Mode  string // LeaseModeRead ("read") or LeaseModeWrite ("write", default)
 	Paths []string
 	Hosts []string
 }
@@ -100,6 +101,21 @@ func leasePathKey(canonPath string) string {
 
 func leaseHostKey(host string) string {
 	return "host:" + host
+}
+
+func leaseReadPathKey(canonPath, job string) string {
+	return "read:path:" + canonPath + ":" + job
+}
+
+func leaseReadHostKey(host, job string) string {
+	return "read:host:" + host + ":" + job
+}
+
+func leaseEffectiveMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), LeaseModeRead) {
+		return LeaseModeRead
+	}
+	return LeaseModeWrite
 }
 
 // leaseCanonicalPath normalizes an absolute path and resolves symlinks across
@@ -271,6 +287,7 @@ func leaseNormalizeSpec(spec leaseSpec) (leaseSpec, error) {
 	return leaseSpec{
 		Owner: owner,
 		Job:   job,
+		Mode:  leaseEffectiveMode(spec.Mode),
 		Paths: paths,
 		Hosts: hosts,
 	}, nil
@@ -280,6 +297,7 @@ func leaseFindConflict(existing map[string]*Lease, req leaseSpec) (*Lease, strin
 	if len(existing) == 0 {
 		return nil, ""
 	}
+	reqMode := leaseEffectiveMode(req.Mode)
 	keys := make([]string, 0, len(existing))
 	for k := range existing {
 		keys = append(keys, k)
@@ -289,6 +307,10 @@ func leaseFindConflict(existing map[string]*Lease, req leaseSpec) (*Lease, strin
 	for _, k := range keys {
 		l := existing[k]
 		if l == nil {
+			continue
+		}
+		// Shared read leases coexist concurrently; write and recovery leases remain exclusive.
+		if l.Status != leaseStatusRecovery && reqMode == LeaseModeRead && leaseEffectiveMode(l.Mode) == LeaseModeRead {
 			continue
 		}
 		if l.Path != "" {
@@ -418,13 +440,18 @@ func leaseAcquire(ctx context.Context, store *Store, rawSpec leaseSpec) (*leaseH
 
 			ts := now()
 			keys = make([]string, 0, len(spec.Paths)+len(spec.Hosts))
+			mode := leaseEffectiveMode(spec.Mode)
 			for _, p := range spec.Paths {
 				k := leasePathKey(p)
+				if mode == LeaseModeRead {
+					k = leaseReadPathKey(p, spec.Job)
+				}
 				st.Leases[k] = &Lease{
 					Owner:   spec.Owner,
 					Path:    p,
 					Job:     spec.Job,
 					Status:  leaseStatusAcquired,
+					Mode:    mode,
 					PID:     0,
 					Updated: ts,
 				}
@@ -432,11 +459,15 @@ func leaseAcquire(ctx context.Context, store *Store, rawSpec leaseSpec) (*leaseH
 			}
 			for _, h := range spec.Hosts {
 				k := leaseHostKey(h)
+				if mode == LeaseModeRead {
+					k = leaseReadHostKey(h, spec.Job)
+				}
 				st.Leases[k] = &Lease{
 					Owner:   spec.Owner,
 					Host:    h,
 					Job:     spec.Job,
 					Status:  leaseStatusAcquired,
+					Mode:    mode,
 					PID:     0,
 					Updated: ts,
 				}
