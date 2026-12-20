@@ -322,3 +322,7 @@ EULER_LIVE_TEST=1 go test -v ./internal/agent -run TestLiveDeepSeekEndToEnd
 - **Secret Scan Before Push Rule:** Before every `git commit` / `git push`, always scan tracked and staged files (and `.git/config`) for secrets (API keys like `sk-...`, GitHub tokens `ghp_...` / `github_pat_...`, private keys, credentials). Never embed tokens in remote URLs or commit secret files.
 - **Auto-Commit & Push Rule:** After every completed, verified change (`go vet ./...`, `go test -count=1 ./...`, `go build -o euler .`, and secret scan), automatically commit and push to `origin/main` without waiting for the user to ask.
 - Keep `go vet ./...` and `go test ./...` passing before finishing any change.
+
+## Euler Ultra (opt-in)
+
+`internal/ultra` is the separate multi-agent runtime. See `ARCHITECTURE.md` and decision 027. Preserve default Euler TUI, headless, provider and session behavior. Do not commit local policy, runtime databases, user transcripts, test credentials or model output. Ultra data belongs in a private per-user directory, never the repository.

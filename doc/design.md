@@ -427,3 +427,11 @@ This document records numbered architectural and technical design decisions for 
   - Update `/context` (`internal/tui/context_ui.go`) to display `· cache hit X%` whenever `LastPromptTokens > 0` (including `0%` on cold first turns).
 - **Rationale:** Verified live on `chatgpt/gpt-6.3-astra`: Turn 2 jumped from `0%` to `99.0%` prompt cache hit (`2005 / 2026` cached tokens), and complex multi-step tasks are no longer aborted at 25 `bash` calls.
 - **Revisit If:** We later add an optional `/settings` circuit-breaker limit for unattended headless runs.
+
+## Decision 027: Opt-in Euler Ultra orchestration and persistent state
+
+- **Context:** One developer conversation needs to coordinate concurrent tasks and resumable workers without changing classic Euler.
+- **Options:** Modify every classic session; use an external harness; isolate an opt-in runtime while sharing Euler provider, skills and terminal primitives.
+- **Decision:** Use `euler ultra`, separate agent contexts and one local runtime. Use bbolt for transactional, single-writer state in a private directory, not concurrently mutated shared JSONL. Default to the OpenCode Go catalog ID `opencode-go/deepseek-v4.1-flash` at high effort for this test cycle. Keep the Leader out of the shell and the database authoritative for ownership and waits.
+- **Rationale:** Existing users keep their flags and state. Disjoint tasks can run simultaneously without two writers updating one session. An offline planner can verify the runtime without model credentials.
+- **Revisit if:** multiple daemon hosts need to share state, per-turn database costs grow large, or Classic and Ultra need interoperable histories.
