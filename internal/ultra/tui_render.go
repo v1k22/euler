@@ -136,10 +136,13 @@ func newTUIStylesFromTheme(t theme.Theme) tuiStyles {
 
 // tuiMarkdown wraps glamour with Euler's compact chat stylesheet, cached per wrap width.
 type tuiMarkdown struct {
-	dark     bool
-	theme    theme.Theme
-	width    int
-	renderer *glamour.TermRenderer
+	dark          bool
+	theme         theme.Theme
+	width         int
+	renderer      *glamour.TermRenderer
+	liveCacheText string
+	liveCacheW    int
+	liveCacheOut  string
 }
 
 func newTUIMarkdown(t theme.Theme) *tuiMarkdown {
@@ -220,6 +223,43 @@ func (r *tuiMarkdown) render(md string, width int, fallback lipgloss.Style) stri
 		return termui.TrimLinesRightSpacesANSI(fallback.Width(width).Render(trimmed))
 	}
 	return termui.TrimLinesRightSpacesANSI(strings.Trim(out, "\n"))
+}
+
+// renderStreaming renders live streaming Markdown via Glamour (auto-closing any
+// unclosed code fences so code blocks highlight smoothly mid-stream) with a
+// 1-entry cache so tick re-renders don't re-run Glamour when text hasn't changed.
+func (r *tuiMarkdown) renderStreaming(md string, width int, fallback lipgloss.Style) string {
+	if r.liveCacheText == md && r.liveCacheW == width && r.liveCacheOut != "" {
+		return r.liveCacheOut
+	}
+	out := r.render(tuiCloseOpenFences(md), width, fallback)
+	r.liveCacheText = md
+	r.liveCacheW = width
+	r.liveCacheOut = out
+	return out
+}
+
+func tuiCloseOpenFences(md string) string {
+	var openMarker string
+	for _, line := range strings.Split(md, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if openMarker == "" {
+			if strings.HasPrefix(trimmed, "```") {
+				openMarker = "```"
+			} else if strings.HasPrefix(trimmed, "~~~") {
+				openMarker = "~~~"
+			}
+		} else if strings.HasPrefix(trimmed, openMarker) {
+			openMarker = ""
+		}
+	}
+	if openMarker == "" {
+		return md
+	}
+	if strings.HasSuffix(md, "\n") {
+		return md + openMarker
+	}
+	return md + "\n" + openMarker
 }
 
 func tuiIndentBlock(s string) string {

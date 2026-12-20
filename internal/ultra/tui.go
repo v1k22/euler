@@ -1461,7 +1461,7 @@ func (m *ultraTUI) renderLivePreview(a Agent, text string, maxRows int) string {
 	}
 	cw := m.contentWidth()
 	hdr := tuiIndentBlock(m.spinnerView() + " " + m.styles.answerHeader.Render(tuiAgentSpeaker(a)))
-	body := tuiIndentBlock(m.styles.answerBody.Width(cw).Render(text))
+	body := tuiIndentBlock(m.md.renderStreaming(text, cw, m.styles.answerBody))
 	if body == "" {
 		return xansi.Truncate(hdr, m.width, "")
 	}

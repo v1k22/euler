@@ -597,4 +597,13 @@ func TestSeniorMinimalisticDefaultAndThinkingVisibility(t *testing.T) {
 	if ui.mode != tuiModePrompt {
 		t.Fatalf("expected Esc to close model picker")
 	}
+
+	// 7. Live streaming preview renders Markdown via Glamour (no raw ## or ** markers).
+	snap.Agents[1].Status = "running"
+	snap.Agents[1].Live = "## Summary\n**Done** with `auth.js`"
+	ui.applySnapshot(snap, false, ctx)
+	liveMD := xansi.Strip(ui.View())
+	if !strings.Contains(liveMD, "Summary") || !strings.Contains(liveMD, "Done") || strings.Contains(liveMD, "## Summary") || strings.Contains(liveMD, "**Done**") {
+		t.Fatalf("expected live streaming preview to render Markdown instead of raw syntax:\n%s", liveMD)
+	}
 }
