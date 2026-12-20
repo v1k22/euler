@@ -567,4 +567,34 @@ func TestSeniorMinimalisticDefaultAndThinkingVisibility(t *testing.T) {
 	if ui.mode != tuiModePrompt {
 		t.Fatalf("expected Esc to close effort slider")
 	}
+
+	// 5. Interactive /theme picker (no args) navigates with Down arrow + Enter to switch theme.
+	ui.dispatchSlashCommand("/theme", ctx)
+	if ui.mode != tuiModeThemePicker {
+		t.Fatalf("expected /theme to open interactive theme picker, got mode=%v", ui.mode)
+	}
+	themeView := xansi.Strip(ui.View())
+	if !strings.Contains(themeView, "Themes") || !strings.Contains(themeView, "batman") {
+		t.Fatalf("expected interactive /theme picker rendered:\n%s", themeView)
+	}
+	prevTheme := ui.styles.theme.Name
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyDown}, ctx)
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if ui.mode != tuiModePrompt || ui.styles.theme.Name == prevTheme {
+		t.Fatalf("expected /theme arrow+Enter to switch theme (prev=%q cur=%q mode=%v)", prevTheme, ui.styles.theme.Name, ui.mode)
+	}
+
+	// 6. Interactive /model picker (no args) supports typing filter + Esc cancel.
+	ui.dispatchSlashCommand("/model", ctx)
+	if ui.mode != tuiModeModelPicker {
+		t.Fatalf("expected /model to open interactive model picker, got mode=%v", ui.mode)
+	}
+	modelView := xansi.Strip(ui.View())
+	if !strings.Contains(modelView, "Models · Nova") {
+		t.Fatalf("expected interactive /model picker rendered:\n%s", modelView)
+	}
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyEsc}, ctx)
+	if ui.mode != tuiModePrompt {
+		t.Fatalf("expected Esc to close model picker")
+	}
 }

@@ -165,20 +165,7 @@ func (m *ultraTUI) handleThemeCommand(rest string, ctx *termui.Context) {
 	}
 	target := strings.TrimSpace(rest)
 	if target == "" {
-		infos := theme.List(dir)
-		var lines []string
-		lines = append(lines, m.styles.headerTitle.Render("Themes")+m.styles.headerMeta.Render(" · active: "+m.styles.theme.Name))
-		for _, info := range infos {
-			mark := "  "
-			if strings.EqualFold(info.Name, m.styles.theme.Name) {
-				mark = "● "
-			}
-			lines = append(lines, fmt.Sprintf("%s%-18s [%s] %s", mark, info.Name, theme.NormalizeMode(info.Theme.Mode), info.Description))
-		}
-		lines = append(lines, m.styles.headerMeta.Render("Switch with /theme <name>"))
-		if ctx != nil {
-			ctx.Commit(tuiIndentBlock(strings.Join(lines, "\n")) + "\n")
-		}
+		m.openThemePicker()
 		return
 	}
 	loaded, err := theme.Load(dir, target)
@@ -202,9 +189,7 @@ func (m *ultraTUI) handleModelCommand(rest string, ctx *termui.Context) {
 	fields := strings.Fields(rest)
 	ag := m.activeAgentInfo(m.activeAgent)
 	if len(fields) == 0 {
-		if ctx != nil {
-			ctx.Commit(m.renderModelsReport(ag) + "\n")
-		}
+		m.openModelPicker()
 		return
 	}
 	modelID := fields[0]

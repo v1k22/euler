@@ -16,6 +16,7 @@ import (
 	"euler/internal/llm"
 	"euler/internal/settings"
 	"euler/internal/termui"
+	"euler/internal/theme"
 )
 
 const (
@@ -42,6 +43,8 @@ const (
 	tuiModeAgentPicker
 	tuiModeViewPicker
 	tuiModeEffortPicker
+	tuiModeThemePicker
+	tuiModeModelPicker
 )
 
 type tuiPollResultMsg struct {
@@ -216,6 +219,13 @@ type ultraTUI struct {
 	viewMode        string
 	agentViews      map[string]string
 	sliderIdx       int
+	themeItems      []theme.Info
+	themeIdx        int
+	themeScroll     int
+	modelItems      []llm.ModelInfo
+	modelQuery      string
+	modelIdx        int
+	modelScroll     int
 	renderedRunning bool
 
 	width       int
@@ -469,6 +479,14 @@ func (m *ultraTUI) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 	}
 	if m.mode == tuiModeEffortPicker {
 		m.handleEffortPickerKey(ev, ctx)
+		return
+	}
+	if m.mode == tuiModeThemePicker {
+		m.handleThemePickerKey(ev, ctx)
+		return
+	}
+	if m.mode == tuiModeModelPicker {
+		m.handleModelPickerKey(ev, ctx)
 		return
 	}
 
@@ -1512,6 +1530,14 @@ func (m *ultraTUI) View() string {
 		if slider := m.renderEffortSlider(); slider != "" {
 			below = append(below, slider)
 		}
+	} else if m.mode == tuiModeThemePicker {
+		if picker := m.renderThemePicker(); picker != "" {
+			below = append(below, picker)
+		}
+	} else if m.mode == tuiModeModelPicker {
+		if picker := m.renderModelPicker(); picker != "" {
+			below = append(below, picker)
+		}
 	} else if m.mode == tuiModeAgentPicker {
 		// In /agent-view picker mode, prioritize the tree picker within budget so it
 		// stays usable even on short/narrow terminals.
@@ -1619,6 +1645,12 @@ func (m *ultraTUI) renderFooter(activeAg Agent) string {
 	case m.mode == tuiModeEffortPicker:
 		leftStatus = "effort"
 		hint = "←/→ slide · Enter select · Esc back"
+	case m.mode == tuiModeThemePicker:
+		leftStatus = "themes"
+		hint = "↑/↓ select · Enter apply · Esc back"
+	case m.mode == tuiModeModelPicker:
+		leftStatus = "models"
+		hint = "↑/↓ select · type to filter · Enter apply · Esc back"
 	case m.mode == tuiModeAgentPicker:
 		leftStatus = "agent-view"
 		hint = "↑/↓ select · Enter attach · Esc dismiss"
