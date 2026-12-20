@@ -210,3 +210,25 @@ func TestExecuteRoleGuardsAndBashDispatch(t *testing.T) {
 		t.Fatal("expected error for malformed JSON args")
 	}
 }
+
+func TestToolSchemasReflectCrossGroupAndStaleRefRules(t *testing.T) {
+	h := newCollabTestHarness(t, Policy{}, nil)
+	byName := make(map[string]llm.Tool)
+	for _, tl := range h.engine.tools(Agent{ID: "s1", Role: "senior"}) {
+		byName[tl.Function.Name] = tl
+	}
+
+	sendDesc := byName[toolNameSendPeer].Function.Description
+	for _, want := range []string{"ANY Junior peer", "Cross-group steer is refused", "dormant", "never override target binding"} {
+		if !strings.Contains(sendDesc, want) {
+			t.Errorf("send_peer description missing %q: %s", want, sendDesc)
+		}
+	}
+
+	readParams, _ := byName[toolNameBoardRead].Function.Parameters["properties"].(map[string]any)
+	taskProp, _ := readParams["task_id"].(map[string]any)
+	taskDesc, _ := taskProp["description"].(string)
+	if !strings.Contains(taskDesc, "Seniors") || !strings.Contains(taskDesc, "all") {
+		t.Errorf("board_read task_id description should document Senior cross-group access: %s", taskDesc)
+	}
+}

@@ -32,6 +32,7 @@ type State struct {
 }
 type Agent struct {
 	ID, Name, Role, Parent, TaskID, Status, Summary, Project, Path, Branch, Host, Model string
+	Live                                                                                string
 	Updated                                                                             int64
 	History                                                                             []llm.Message
 	Transcript                                                                          []Line

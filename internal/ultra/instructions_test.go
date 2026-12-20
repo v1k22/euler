@@ -187,17 +187,166 @@ func TestSystemPromptLeaderSeniorJunior(t *testing.T) {
 		t.Error("Senior-Web on project 'web' should see project 'web' memory")
 	}
 
-	// 4. Junior prompt checks (5-line summary discipline, sibling list, READONLY).
+	// 4. Junior prompt checks (<=5-line summary discipline, sibling list, READONLY).
 	juniorSys := h.engine.system(Agent{ID: "j1", Role: "junior"})
 	for _, want := range []string{
 		"Euler Ultra Junior",
-		"5-line summary",
+		"<=5-line summary",
 		"Access Mode: READONLY",
 		"## Sibling Juniors (Same Group)",
 		"Junior-Expiry",
 	} {
 		if !strings.Contains(juniorSys, want) {
 			t.Errorf("junior system prompt missing %q", want)
+		}
+	}
+}
+
+func TestSystemPromptAdvertisesExternalPeerJuniorsAndSeniorFailures(t *testing.T) {
+	pol := Policy{
+		Projects: map[string]string{
+			"api": "/srv/api",
+			"web": "/srv/web",
+		},
+		Hosts: []string{"gpu-1"},
+	}
+
+	h := newCollabTestHarness(t, pol, func(st *State) {
+		st.Project = "/srv/api"
+		st.Tasks["t1"] = &Task{
+			ID:      "t1",
+			Title:   "API Auth",
+			Owner:   "s1",
+			Project: "api",
+			Status:  "running",
+			Members: []string{"s1", "j1", "j-fail"},
+			Board: []Entry{
+				{ID: "b1", Author: "s1", Kind: "artifact", Ref: "auth-spec@v1", Text: "v1 draft", At: 100},
+				{ID: "b2", Author: "s1", Kind: "artifact", Ref: "auth-spec@v2", Text: "v2 final", At: 200},
+			},
+		}
+		st.Tasks["t2"] = &Task{
+			ID:      "t2",
+			Title:   "Web UI",
+			Owner:   "s2",
+			Project: "web",
+			Status:  "running",
+			Members: []string{"s2", "j-ext-active", "j-ext-done", "j-ext-idle"},
+			Board: []Entry{
+				{ID: "b3", Author: "s2", Kind: "evidence", Ref: "web-csp@v1", Text: "CSP verified", At: 150},
+			},
+		}
+
+		st.Agents["s1"] = &Agent{
+			ID:      "s1",
+			Name:    "Senior-API",
+			Role:    "senior",
+			Parent:  Leader,
+			TaskID:  "t1",
+			Status:  "running",
+			Project: "api",
+			Path:    "/srv/api",
+			Inbox:   []Envelope{{ID: "env-1", From: "j1", To: "s1", Kind: "handoff", Text: "pending handoff"}},
+		}
+		st.Agents["s2"] = &Agent{
+			ID:      "s2",
+			Name:    "Senior-Web",
+			Role:    "senior",
+			Parent:  Leader,
+			TaskID:  "t2",
+			Status:  "running",
+			Project: "web",
+			Path:    "/srv/web",
+		}
+		st.Agents["j1"] = &Agent{
+			ID:      "j1",
+			Name:    "Junior-API-1",
+			Role:    "junior",
+			Parent:  "s1",
+			TaskID:  "t1",
+			Status:  "running",
+			Project: "api",
+			Path:    "/srv/api",
+		}
+		st.Agents["j-fail"] = &Agent{
+			ID:      "j-fail",
+			Name:    "Junior-Broken",
+			Role:    "junior",
+			Parent:  "s1",
+			TaskID:  "t1",
+			Status:  "failed",
+			Project: "api",
+			Path:    "/srv/api",
+			Transcript: []Line{
+				{Kind: "error", Text: "build failed: undefined symbol Foo", At: 300},
+			},
+		}
+		st.Agents["j-ext-active"] = &Agent{
+			ID:      "j-ext-active",
+			Name:    "Junior-Web-Active",
+			Role:    "junior",
+			Parent:  "s2",
+			TaskID:  "t2",
+			Status:  "waiting_peer",
+			Project: "web",
+			Path:    "/srv/web",
+			Host:    "gpu-1",
+		}
+		st.Agents["j-ext-done"] = &Agent{
+			ID:      "j-ext-done",
+			Name:    "Junior-Web-Completed",
+			Role:    "junior",
+			Parent:  "s2",
+			TaskID:  "t2",
+			Status:  "completed",
+			Project: "web",
+			Path:    "/srv/web",
+		}
+		st.Agents["j-ext-idle"] = &Agent{
+			ID:      "j-ext-idle",
+			Name:    "Junior-Web-Idle",
+			Role:    "junior",
+			Parent:  "s2",
+			Status:  "idle",
+			Project: "web",
+			Path:    "/srv/web",
+		}
+	})
+
+	// 1. Junior system prompt advertises active external peer Junior (from Senior-Web's group)
+	//    and omits dormant (completed/idle) external Juniors!
+	jSys := h.engine.system(Agent{ID: "j1", Role: "junior"})
+	for _, want := range []string{
+		"## External Peer Juniors (Cross-Group Knowledge Exchange)",
+		"Junior-Web-Active",
+		"id=j-ext-active",
+		"Senior-Web (s2)",
+		"host=gpu-1",
+		"cross-group steer is refused",
+	} {
+		if !strings.Contains(jSys, want) {
+			t.Errorf("junior system prompt missing %q:\n%s", want, jSys)
+		}
+	}
+	for _, omit := range []string{"Junior-Web-Completed", "Junior-Web-Idle"} {
+		if strings.Contains(jSys, omit) {
+			t.Errorf("junior system prompt should NOT advertise dormant external junior %q:\n%s", omit, jSys)
+		}
+	}
+
+	// 2. Senior system prompt surfaces failed child error, pending unread inbox warning,
+	//    stale board ref tag, and cross-group published refs in Group Statuses!
+	sSys := h.engine.system(Agent{ID: "s1", Role: "senior"})
+	for _, want := range []string{
+		"Failed Delegated Children (REACTIVE ACTION REQUIRED before completing)",
+		"Junior-Broken (id=j-fail): build failed: undefined symbol Foo",
+		"Pending Unread Inbox Messages (handle all before completing): 1",
+		"(stale; latest=auth-spec@v2)",
+		"refs=web-csp@v1",
+		"<=3-bullet summary",
+	} {
+		if !strings.Contains(sSys, want) {
+			t.Errorf("senior system prompt missing %q:\n%s", want, sSys)
 		}
 	}
 }

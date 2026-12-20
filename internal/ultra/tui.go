@@ -1302,9 +1302,53 @@ func (m *ultraTUI) renderSlashSuggestions(suggestions []tuiSlashCommand, maxRows
 	return strings.Join(lines, "\n")
 }
 
-// View renders Euler's inline live bottom chrome: top recipient bar, input box,
-// bottom bar, optional question/background status lines, task group tree (or
-// interactive /agent-view tree picker), and compact footer.
+func (m *ultraTUI) activeLiveText(a Agent) string {
+	if tuiDefaultStatus(a.Status) != "running" {
+		return ""
+	}
+	trimmed := strings.TrimRight(a.Live, "\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return ""
+	}
+	if n := len(a.Transcript); n > 0 {
+		last := a.Transcript[n-1]
+		if last.Kind == "assistant" && strings.TrimSpace(last.Text) == strings.TrimSpace(trimmed) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func (m *ultraTUI) renderLivePreview(a Agent, text string, maxRows int) string {
+	if maxRows <= 0 || strings.TrimSpace(text) == "" {
+		return ""
+	}
+	cw := m.contentWidth()
+	hdr := tuiIndentBlock(m.spinnerView() + " " + m.styles.answerHeader.Render(tuiAgentSpeaker(a)))
+	body := tuiIndentBlock(m.styles.answerBody.Width(cw).Render(text))
+	if body == "" {
+		return xansi.Truncate(hdr, m.width, "")
+	}
+	bodyLines := strings.Split(body, "\n")
+	if maxRows == 1 {
+		return xansi.Truncate(bodyLines[len(bodyLines)-1], m.width, "")
+	}
+	bodyBudget := maxRows - 1
+	if len(bodyLines) > bodyBudget {
+		bodyLines = bodyLines[len(bodyLines)-bodyBudget:]
+	}
+	out := make([]string, 0, len(bodyLines)+1)
+	out = append(out, xansi.Truncate(hdr, m.width, ""))
+	for _, ln := range bodyLines {
+		out = append(out, xansi.Truncate(ln, m.width, ""))
+	}
+	return strings.Join(out, "\n")
+}
+
+// View renders Euler's inline live bottom chrome: optional streaming live tail
+// for the attached agent, top recipient bar, input box, bottom bar, optional
+// question/background status lines, task group tree (or interactive /agent-view
+// tree picker), and compact footer.
 func (m *ultraTUI) View() string {
 	if m.width <= 0 {
 		m.width = 80
@@ -1316,6 +1360,7 @@ func (m *ultraTUI) View() string {
 	activeAg := m.activeAgentInfo(m.activeAgent)
 	promptFocused := m.mode == tuiModePrompt
 	readOnlyDraft := tuiHasReadOnlyPrefix(m.input.ExpandedValue())
+	liveText := m.activeLiveText(activeAg)
 
 	topBar := m.renderTopBar(activeAg, promptFocused, readOnlyDraft)
 	bottomBarStyle := m.styles.barActive
@@ -1357,34 +1402,40 @@ func (m *ultraTUI) View() string {
 			}
 		}
 	} else {
+		belowBudget := budget
+		if liveText != "" && belowBudget > 3 {
+			reserve := min(max(belowBudget/3, 3), belowBudget)
+			belowBudget -= reserve
+		}
+
 		// 1. Slash command suggestions (when typing / in prompt mode).
-		if sugs := m.slashSuggestions(); len(sugs) > 0 && budget > 0 {
-			capRows := min(len(sugs), min(tuiMaxSlashVisible, budget))
+		if sugs := m.slashSuggestions(); len(sugs) > 0 && belowBudget > 0 {
+			capRows := min(len(sugs), min(tuiMaxSlashVisible, belowBudget))
 			if rendered := m.renderSlashSuggestions(sugs, capRows); rendered != "" {
 				below = append(below, rendered)
-				budget -= strings.Count(rendered, "\n") + 1
+				belowBudget -= strings.Count(rendered, "\n") + 1
 			}
 		}
 
 		// 2. Non-focus-stealing pending question notification.
-		if alert := m.renderQuestionAlert(); alert != "" && budget > 0 {
+		if alert := m.renderQuestionAlert(); alert != "" && belowBudget > 0 {
 			below = append(below, alert)
-			budget--
+			belowBudget--
 		}
 
 		// 3. Optional background / connection error / lease status lines.
-		if bgLines := m.renderBackgroundStatusLines(); len(bgLines) > 0 && budget > 0 {
-			if len(bgLines) > budget {
-				bgLines = bgLines[:budget]
+		if bgLines := m.renderBackgroundStatusLines(); len(bgLines) > 0 && belowBudget > 0 {
+			if len(bgLines) > belowBudget {
+				bgLines = bgLines[:belowBudget]
 			}
 			below = append(below, strings.Join(bgLines, "\n"))
-			budget -= len(bgLines)
+			belowBudget -= len(bgLines)
 		}
 
 		// 4. Optional passive task group tree directly below input.
-		if budget > 0 && tuiHasPassiveTreeActivity(m.snap, m.activeAgent) {
+		if belowBudget > 0 && tuiHasPassiveTreeActivity(m.snap, m.activeAgent) {
 			rows := tuiBuildAgentTree(m.snap, m.activeAgent, false)
-			maxTree := min(budget, 8)
+			maxTree := min(belowBudget, 8)
 			if tree := tuiRenderAgentTree(rows, -1, false, m.width, maxTree, m.spinnerView(), m.styles); tree != "" {
 				below = append(below, tree)
 			}
@@ -1396,7 +1447,21 @@ func (m *ultraTUI) View() string {
 	if footer != "" {
 		parts = append(parts, footer)
 	}
-	return strings.Join(parts, "\n")
+	chrome := strings.Join(parts, "\n")
+	if liveText != "" {
+		chromeLines := strings.Count(chrome, "\n") + 1
+		avail := m.height - chromeLines
+		if avail >= 2 {
+			if liveBlock := m.renderLivePreview(activeAg, liveText, avail-1); liveBlock != "" {
+				return liveBlock + "\n\n" + chrome
+			}
+		} else if avail == 1 {
+			if liveBlock := m.renderLivePreview(activeAg, liveText, 1); liveBlock != "" {
+				return liveBlock + "\n" + chrome
+			}
+		}
+	}
+	return chrome
 }
 
 func (m *ultraTUI) renderFooter(activeAg Agent) string {

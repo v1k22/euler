@@ -325,7 +325,7 @@ func toolDefSendPeer() llm.Tool {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        toolNameSendPeer,
-			Description: "Send a durable direct message to an authorized peer, child, or parent with explicit task and steering context. Automatically wakes peers in waiting_peer/idle status.",
+			Description: "Send a durable direct message to an authorized peer, child, or parent (Juniors may message their parent Senior and ANY Junior peer across groups for knowledge exchange). Wakes active peers only; dormant recipients receive informational notifications on transcript and task board without waking idle jobs. Cross-group steer is refused, and cross-task messages never override target binding or read/write scope.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -340,20 +340,20 @@ func toolDefSendPeer() llm.Tool {
 					"kind": map[string]any{
 						"type":        "string",
 						"enum":        []string{"peer", "steer", "request", "response"},
-						"description": "Optional message kind (default 'peer'; use 'steer' when redirecting a child or Senior).",
+						"description": "Optional message kind (default 'peer'; 'steer' is only allowed for Leader->active Senior or Senior->own active Junior in the same group; cross-group steer is refused).",
 					},
 					"task_id": map[string]any{
 						"type":        "string",
-						"description": "Optional explicit Task ID providing context (defaults to your active Task or recipient's Task).",
+						"description": "Optional explicit Task ID providing source context (must reference an existing task; never overrides recipient's task binding).",
 					},
 					"reply_to": map[string]any{
 						"type":        "string",
-						"description": "Optional Envelope ID that this message replies to.",
+						"description": "Optional existing Envelope ID that this message replies to (stale/unknown IDs are rejected).",
 					},
 					"refs": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "Optional versioned artifact or evidence references (e.g., 'api-spec@v2').",
+						"description": "Optional versioned artifact or evidence references (e.g., 'api-spec@v2'); stale superseded versions are rejected.",
 					},
 				},
 				"required": []string{"to", "message"},
@@ -377,12 +377,12 @@ func toolDefBoardPublish() llm.Tool {
 					},
 					"kind": map[string]any{
 						"type":        "string",
-						"enum":        []string{"evidence", "artifact", "decision", "finding", "test_result", "blocker", "note"},
-						"description": "Optional board entry kind (default 'evidence').",
+						"enum":        []string{"evidence", "artifact", "build", "pass", "fail", "decision", "finding", "test_result", "blocker", "note"},
+						"description": "Optional board entry kind (default 'evidence'). Use 'build' for versioned builds requiring verification, 'pass'/'fail' referencing that exact build@vN with config and evidence, or 'blocker' if blocked.",
 					},
 					"ref": map[string]any{
 						"type":        "string",
-						"description": "Optional artifact identifier/path (automatically versioned as '<ref>@v1', '<ref>@v2', ... unless already suffixed with '@v<N>').",
+						"description": "Optional artifact identifier/path (automatically versioned as '<ref>@v1', '<ref>@v2', ...; explicit stale/duplicate '@v<N>' versions are rejected).",
 					},
 					"task_id": map[string]any{
 						"type":        "string",
@@ -400,13 +400,13 @@ func toolDefBoardRead() llm.Tool {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        toolNameBoardRead,
-			Description: "Read published evidence, versioned artifact references, member statuses, and recorded handoffs from your Task board or another Group's board.",
+			Description: "Read published evidence, versioned artifact references, member statuses, and recorded handoffs from your Task board or across Groups.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"task_id": map[string]any{
 						"type":        "string",
-						"description": "Optional Task ID to inspect (defaults to your active Task; Seniors and Leader may pass any Task ID or 'all').",
+						"description": "Optional Task ID to inspect (defaults to your active Task; Seniors and Leader may pass any Task ID, 'all', or omit when no active task to inspect all published boards).",
 					},
 					"kind": map[string]any{
 						"type":        "string",
@@ -447,7 +447,7 @@ func toolDefWait() llm.Tool {
 					"for_agents": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "Optional list of agent IDs or names you are waiting on.",
+						"description": "Optional list of active agent IDs or names you are waiting on (stale/unknown or already-finished agents are rejected).",
 					},
 				},
 				"required": []string{"reason"},

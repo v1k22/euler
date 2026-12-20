@@ -30,6 +30,9 @@ type Engine struct {
 	engineWG          sync.WaitGroup
 	engineDefaultPath string
 
+	live  livePreview
+	edits editReservations
+
 	// Optional hooks used by unit tests to isolate worker logic from tool schemas.
 	workerSystemFn  func(Agent) string
 	workerToolsFn   func(Agent) []llm.Tool
@@ -129,6 +132,10 @@ func NewEngine(store *Store, policy Policy, planner Planner, cwd string) (*Engin
 		return nil, fmt.Errorf("ultra engine: init leader: %w", err)
 	}
 
+	if err := e.recoverShellJobs(); err != nil {
+		_ = e.Close()
+		return nil, fmt.Errorf("ultra engine: recover shell jobs: %w", err)
+	}
 	if err := e.recoverJobs(); err != nil {
 		_ = e.Close()
 		return nil, fmt.Errorf("ultra engine: recover jobs: %w", err)
@@ -157,6 +164,7 @@ func (e *Engine) Close() error {
 		cancel()
 	}
 	e.engineWG.Wait()
+	e.live.clearAll()
 	return nil
 }
 
@@ -173,7 +181,12 @@ func (e *Engine) Handle(ctx context.Context, req Request) (Snapshot, error) {
 
 	switch strings.ToLower(strings.TrimSpace(req.Op)) {
 	case "status":
-		return e.store.Snapshot()
+		snap, err := e.store.Snapshot()
+		if err != nil {
+			return Snapshot{}, err
+		}
+		e.live.splice(&snap)
+		return snap, nil
 	case "prompt":
 		return e.engineHandlePrompt(req)
 	case "answer":
@@ -190,6 +203,8 @@ func (e *Engine) Handle(ctx context.Context, req Request) (Snapshot, error) {
 		return e.engineHandleCreate(req)
 	case "gc":
 		return e.engineHandleGC()
+	case "reconcile":
+		return e.reconcile(req)
 	default:
 		return Snapshot{}, fmt.Errorf("ultra engine: unsupported op %q", req.Op)
 	}
@@ -254,33 +269,63 @@ func (e *Engine) recoverJobs() error {
 					}
 				}
 			case "waiting_user":
-				if len(a.Inbox) > 0 {
+				if engineHasRecoveryLease(st, a.ID) {
+					a.Status = "recovery"
+					a.Updated = ts
+				} else if engineInboxHasUserOrAnswer(a.Inbox) {
 					a.Status = "queued"
 					a.Updated = ts
 					wakeIDs = append(wakeIDs, a.ID)
 				}
 			case "waiting_peer":
-				if len(a.Inbox) > 0 {
+				if engineHasRecoveryLease(st, a.ID) {
+					a.Status = "recovery"
+					a.Updated = ts
+				} else if engineHasUnansweredQuestion(st, a.ID) && !engineInboxHasUserOrAnswer(a.Inbox) {
+					a.Status = "waiting_user"
+					a.Updated = ts
+				} else if len(a.Inbox) > 0 {
 					a.Status = "queued"
 					a.Updated = ts
 					wakeIDs = append(wakeIDs, a.ID)
 				}
 			case "queued":
-				if len(a.Inbox) > 0 || a.Pending != nil {
+				if engineHasRecoveryLease(st, a.ID) {
+					a.Status = "recovery"
+					a.Updated = ts
+				} else if a.Pending == nil && engineHasUnansweredQuestion(st, a.ID) && !engineInboxHasUserOrAnswer(a.Inbox) {
+					a.Status = "waiting_user"
+					a.Updated = ts
+				} else if len(a.Inbox) > 0 || a.Pending != nil {
 					wakeIDs = append(wakeIDs, a.ID)
 				} else {
 					stName, _ := engineRestoreStatus(st, a)
 					a.Status = stName
 					a.Updated = ts
 				}
-			case "paused", "recovery", "cancelled":
-				// Preserve explicitly paused, recovery, or cancelled agents.
+			case "recovery":
+				// Preserve recovery agents and ensure owned running tasks reflect recovery.
+				if a.TaskID != "" {
+					if t := st.Tasks[a.TaskID]; t != nil && t.Owner == a.ID && t.Status == "running" {
+						t.Status = "recovery"
+					}
+				}
+			case "paused", "cancelled":
+				// Preserve explicitly paused or cancelled agents.
 			default:
 				// idle, completed, failed, waiting_resource, or blank status with queued work.
-				if len(a.Inbox) > 0 {
-					a.Status = "queued"
+				if engineHasRecoveryLease(st, a.ID) {
+					a.Status = "recovery"
 					a.Updated = ts
-					wakeIDs = append(wakeIDs, a.ID)
+				} else if len(a.Inbox) > 0 {
+					if engineHasUnansweredQuestion(st, a.ID) && !engineInboxHasUserOrAnswer(a.Inbox) {
+						a.Status = "waiting_user"
+						a.Updated = ts
+					} else {
+						a.Status = "queued"
+						a.Updated = ts
+						wakeIDs = append(wakeIDs, a.ID)
+					}
 				}
 			}
 		}
@@ -315,6 +360,9 @@ func (e *Engine) engineHandlePrompt(req Request) (Snapshot, error) {
 		if a == nil {
 			return fmt.Errorf("ultra engine: agent %q not found", targetID)
 		}
+		if engineHasRecoveryLease(st, a.ID) || (a.Status == "recovery" && engineHasRetainedLease(st, a.ID)) {
+			return fmt.Errorf("ultra engine: agent %q is in recovery with a retained lease; reconcile or cancel before prompting", a.ID)
+		}
 
 		env := Envelope{
 			ID:   newID(),
@@ -325,8 +373,9 @@ func (e *Engine) engineHandlePrompt(req Request) (Snapshot, error) {
 			At:   ts,
 		}
 
+		leaderHeld := engineIsActiveStatus(a.Status) || a.Status == "paused" || a.Status == "recovery"
 		if a.Role == Leader {
-			if !engineIsActiveStatus(a.Status) && a.TaskID == "" && st.Project != "" {
+			if !leaderHeld && a.TaskID == "" && st.Project != "" {
 				a.Project = st.Project
 				if p := e.engineProjectPath(st.Project); p != "" {
 					a.Path = p
@@ -353,11 +402,11 @@ func (e *Engine) engineHandlePrompt(req Request) (Snapshot, error) {
 						Members:  []string{Leader},
 					}
 					env.TaskID = tid
-					if !engineIsActiveStatus(a.Status) {
+					if !leaderHeld {
 						a.TaskID = tid
 					}
 				}
-			} else if !engineIsActiveStatus(a.Status) && a.TaskID != "" {
+			} else if !leaderHeld && a.TaskID != "" {
 				if t := st.Tasks[a.TaskID]; t == nil || engineIsTerminalStatus(t.Status) || engineIsLeaderScratchTask(t) {
 					a.TaskID = ""
 				}
@@ -401,8 +450,8 @@ func (e *Engine) engineHandlePrompt(req Request) (Snapshot, error) {
 		a.Updated = ts
 
 		switch a.Status {
-		case "paused":
-			// Stay paused until explicitly resumed.
+		case "paused", "recovery":
+			// Stay paused/recovery until explicitly resumed.
 		case "running", "queued":
 			shouldWake = true
 		default:
@@ -469,7 +518,7 @@ func (e *Engine) engineHandleAnswer(req Request) (Snapshot, error) {
 		})
 		orig.Updated = ts
 
-		if orig.Status != "paused" && orig.Status != "cancelled" {
+		if orig.Status != "paused" && orig.Status != "cancelled" && orig.Status != "recovery" {
 			if orig.Status != "running" {
 				orig.Status = "queued"
 			}
@@ -574,6 +623,7 @@ func (e *Engine) engineHandlePause(req Request) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 
+	e.live.clear(targetID)
 	if cancelChat {
 		// Cancel only an in-flight LLM call; let any running tool finish and checkpoint cleanly.
 		e.engineCancelWorker(targetID, true)
@@ -601,6 +651,9 @@ func (e *Engine) engineHandleResume(req Request) (Snapshot, error) {
 		}
 		if a.Status != "paused" && a.Status != "recovery" {
 			return nil
+		}
+		if engineHasRecoveryLease(st, a.ID) || (a.Status == "recovery" && engineHasRetainedLease(st, a.ID)) {
+			return fmt.Errorf("ultra engine: agent %q has a retained recovery lease; reconcile or cancel before resuming", a.ID)
 		}
 
 		nextStatus, wake := engineRestoreStatus(st, a)
@@ -684,6 +737,7 @@ func (e *Engine) engineHandleCancel(req Request) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 
+	e.live.clear(targetID)
 	e.engineCancelWorker(targetID, false)
 	e.engineMaybeEvict()
 	return e.store.Snapshot()
@@ -709,8 +763,8 @@ func (e *Engine) engineHandleProject(req Request) (Snapshot, error) {
 		st.Project = projID
 
 		if leader := st.Agents[Leader]; leader != nil {
-			// Do not retarget an active in-flight assignment; idle leader switches immediately.
-			if !engineIsActiveStatus(leader.Status) && leader.TaskID == "" {
+			// Do not retarget an active, paused, or recovery assignment; idle leader switches immediately.
+			if !engineIsActiveStatus(leader.Status) && leader.Status != "paused" && leader.Status != "recovery" && leader.TaskID == "" {
 				leader.Project = projID
 				leader.Path = absPath
 				leader.Updated = ts
@@ -1058,16 +1112,64 @@ func engineFindOwningSenior(st *State, orig *Agent, taskID string) *Agent {
 }
 
 func engineRestoreStatus(st *State, a *Agent) (string, bool) {
-	if a.Pending != nil || len(a.Inbox) > 0 {
+	if a.Pending != nil {
 		return "queued", true
 	}
 	if engineHasUnansweredQuestion(st, a.ID) {
+		if engineInboxHasUserOrAnswer(a.Inbox) {
+			return "queued", true
+		}
 		return "waiting_user", false
+	}
+	if len(a.Inbox) > 0 {
+		return "queued", true
 	}
 	if engineHasActiveSubordinates(st, a.ID) {
 		return "waiting_peer", false
 	}
 	return "idle", false
+}
+
+// engineIsUserEnvelope reports whether env is direct user input (an explicit
+// user prompt or a question answer), excluding peer messages and decision copies.
+func engineIsUserEnvelope(env Envelope) bool {
+	if env.From != "user" {
+		return false
+	}
+	return env.Kind == "" || env.Kind == "user" || env.Kind == "answer"
+}
+
+func engineInboxHasUserOrAnswer(inbox []Envelope) bool {
+	for _, env := range inbox {
+		if env.Kind == "answer" || engineIsUserEnvelope(env) {
+			return true
+		}
+	}
+	return false
+}
+
+func engineHasRetainedLease(st *State, agentID string) bool {
+	if st == nil || len(st.Leases) == 0 || agentID == "" {
+		return false
+	}
+	for _, l := range st.Leases {
+		if l != nil && l.Owner == agentID {
+			return true
+		}
+	}
+	return false
+}
+
+func engineHasRecoveryLease(st *State, agentID string) bool {
+	if st == nil || len(st.Leases) == 0 || agentID == "" {
+		return false
+	}
+	for _, l := range st.Leases {
+		if l != nil && l.Owner == agentID && l.Status == leaseStatusRecovery {
+			return true
+		}
+	}
+	return false
 }
 
 func engineHasUnansweredQuestion(st *State, agentID string) bool {

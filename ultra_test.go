@@ -180,6 +180,38 @@ func TestParseUltraCLI(t *testing.T) {
 		}
 	})
 
+	t.Run("reconcile", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		opts, err := parseUltraCLI([]string{"reconcile", "job-deadbeef", "--confirmed-stopped"}, &errBuf)
+		if err != nil {
+			t.Fatalf("reconcile error: %v", err)
+		}
+		if opts.cmd != "reconcile" || opts.reconcileJobID != "job-deadbeef" || !opts.reconcileConfirmedStopped || opts.jsonOutput {
+			t.Fatalf("reconcile opts = %+v", opts)
+		}
+
+		opts, err = parseUltraCLI([]string{"reconcile", "--confirmed-stopped", "--json", "job-123"}, &errBuf)
+		if err != nil {
+			t.Fatalf("reconcile flag-first error: %v", err)
+		}
+		if opts.cmd != "reconcile" || opts.reconcileJobID != "job-123" || !opts.reconcileConfirmedStopped || !opts.jsonOutput {
+			t.Fatalf("reconcile flag-first opts = %+v", opts)
+		}
+
+		opts, err = parseUltraCLI([]string{"--json", "reconcile", "job-456", "--confirmed-stopped"}, &errBuf)
+		if err != nil {
+			t.Fatalf("reconcile global --json error: %v", err)
+		}
+		if opts.cmd != "reconcile" || opts.reconcileJobID != "job-456" || !opts.reconcileConfirmedStopped || !opts.jsonOutput {
+			t.Fatalf("reconcile global --json opts = %+v", opts)
+		}
+
+		_, err = parseUltraCLI([]string{"reconcile", "--help"}, &errBuf)
+		if !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("reconcile --help err = %v, want flag.ErrHelp", err)
+		}
+	})
+
 	t.Run("help hides serve and documents already-running flags", func(t *testing.T) {
 		var errBuf bytes.Buffer
 		_, err := parseUltraCLI([]string{"--help"}, &errBuf)
@@ -192,6 +224,9 @@ func TestParseUltraCLI(t *testing.T) {
 		}
 		if !strings.Contains(helpText, "euler ultra restart") {
 			t.Fatalf("help output should document restart for already-running startup flags:\n%s", helpText)
+		}
+		if !strings.Contains(helpText, "reconcile <job-id> --confirmed-stopped") {
+			t.Fatalf("help output should document reconcile command:\n%s", helpText)
 		}
 	})
 
@@ -208,6 +243,21 @@ func TestParseUltraCLI(t *testing.T) {
 			{"project"},
 			{"agent", "leader"},
 			{"status", "extra"},
+			{"reconcile"},
+			{"reconcile", "job-1"},
+			{"reconcile", "job-1", "--confirmed-stopped=false"},
+			{"reconcile", "--confirmed-stopped"},
+			{"reconcile", "job-1", "job-2", "--confirmed-stopped"},
+			{"reconcile", "", "--confirmed-stopped"},
+			{"reconcile", " job-1 ", "--confirmed-stopped"},
+			{"reconcile", "job 1", "--confirmed-stopped"},
+			{"reconcile", "job\n1", "--confirmed-stopped"},
+			{"reconcile", "job-1", "--confirmed-stopped", "--force"},
+			{"--leader", "m1", "reconcile", "job-1", "--confirmed-stopped"},
+			{"--effort", "high", "reconcile", "job-1", "--confirmed-stopped"},
+			{"--readonly", "reconcile", "job-1", "--confirmed-stopped"},
+			{"-p", "hi", "reconcile", "job-1", "--confirmed-stopped"},
+			{"reconcile", "--", "job-1", "--confirmed-stopped"},
 		}
 		for _, tc := range cases {
 			var errBuf bytes.Buffer
@@ -758,4 +808,150 @@ func TestUltraDirAndAuthResolution(t *testing.T) {
 	if key != "ocg-test-secret" || baseURL != config.DefaultOpenCodeGoBaseURL {
 		t.Fatalf("got key=%q baseURL=%q", key, baseURL)
 	}
+}
+
+func TestUltraReconcileCLI(t *testing.T) {
+	t.Run("sends exact reconcile request without auto-start or retry", func(t *testing.T) {
+		rt := &fakeUltraRuntime{
+			running: true,
+			snapshot: ultra.Snapshot{
+				Project: "/work/repo",
+				Agents: []ultra.Agent{
+					{ID: "sen-1", Role: "senior", Status: "recovery"},
+				},
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runUltraCLIWithDeps(
+			context.Background(),
+			[]string{"reconcile", "job-dead1234", "--confirmed-stopped"},
+			strings.NewReader(""),
+			&stdout,
+			&stderr,
+			rt.deps("/tmp/u", "/work/repo"),
+		)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr=%q", code, stderr.String())
+		}
+		if rt.spawnCalls != 0 {
+			t.Fatalf("reconcile must not spawn daemon, got %d", rt.spawnCalls)
+		}
+		if len(rt.requests) != 1 {
+			t.Fatalf("expected exactly 1 request, got %+v", rt.requests)
+		}
+		wantReq := ultra.Request{
+			Op:   "reconcile",
+			ID:   "job-dead1234",
+			Text: "confirmed-stopped",
+		}
+		if rt.requests[0] != wantReq {
+			t.Fatalf("request = %+v, want %+v", rt.requests[0], wantReq)
+		}
+		if !strings.Contains(stdout.String(), "job-dead1234") || !strings.Contains(stdout.String(), "recovery") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+	})
+
+	t.Run("json output on success", func(t *testing.T) {
+		rt := &fakeUltraRuntime{
+			running: true,
+			snapshot: ultra.Snapshot{
+				Project: "/work/repo",
+				Agents:  []ultra.Agent{{ID: "sen-1", Role: "senior", Status: "recovery"}},
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runUltraCLIWithDeps(
+			context.Background(),
+			[]string{"reconcile", "job-abc", "--confirmed-stopped", "--json"},
+			strings.NewReader(""),
+			&stdout,
+			&stderr,
+			rt.deps("/tmp/u", "/work/repo"),
+		)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr=%q", code, stderr.String())
+		}
+		var snap ultra.Snapshot
+		if err := json.Unmarshal(stdout.Bytes(), &snap); err != nil {
+			t.Fatalf("decode json: %v\n%s", err, stdout.String())
+		}
+		if snap.Project != "/work/repo" || len(snap.Agents) != 1 || snap.Agents[0].Status != "recovery" {
+			t.Fatalf("unexpected json snapshot: %+v", snap)
+		}
+	})
+
+	t.Run("offline daemon fails without auto-start", func(t *testing.T) {
+		rt := &fakeUltraRuntime{running: false}
+		deps := rt.deps("/tmp/u", "/work/repo")
+		deps.connect = func(string) ultra.Call {
+			return func(ctx context.Context, req ultra.Request) (ultra.Snapshot, error) {
+				return ultra.Snapshot{}, ultra.ErrOffline
+			}
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runUltraCLIWithDeps(context.Background(), []string{"reconcile", "job-abc", "--confirmed-stopped"}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if rt.spawnCalls != 0 {
+			t.Fatalf("reconcile must not auto-start offline daemon")
+		}
+		if !strings.Contains(stderr.String(), "not running") {
+			t.Fatalf("expected not-running error, got stderr=%q", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = runUltraCLIWithDeps(context.Background(), []string{"reconcile", "job-abc", "--confirmed-stopped", "--json"}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 1 {
+			t.Fatalf("json offline exit code = %d, want 1", code)
+		}
+		var snap ultra.Snapshot
+		if err := json.Unmarshal(stdout.Bytes(), &snap); err != nil {
+			t.Fatalf("decode offline json: %v\n%s", err, stdout.String())
+		}
+		if snap.Error == "" {
+			t.Fatalf("expected error in offline json snapshot")
+		}
+	})
+
+	t.Run("daemon error surfaces without retry", func(t *testing.T) {
+		calls := 0
+		rt := &fakeUltraRuntime{running: true}
+		deps := rt.deps("/tmp/u", "/work/repo")
+		deps.connect = func(string) ultra.Call {
+			return func(ctx context.Context, req ultra.Request) (ultra.Snapshot, error) {
+				calls++
+				return ultra.Snapshot{}, errors.New("ultra reconcile: refusing to release job \"job-live\" because local process/group 4242 is still live")
+			}
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runUltraCLIWithDeps(context.Background(), []string{"reconcile", "job-live", "--confirmed-stopped"}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if calls != 1 {
+			t.Fatalf("expected exactly 1 call with no silent retry, got %d", calls)
+		}
+		if !strings.Contains(stderr.String(), "still live") {
+			t.Fatalf("expected live-process error in stderr, got %q", stderr.String())
+		}
+	})
+
+	t.Run("missing confirmation exits 2 before contacting daemon", func(t *testing.T) {
+		rt := &fakeUltraRuntime{running: true}
+		var stdout, stderr bytes.Buffer
+		code := runUltraCLIWithDeps(context.Background(), []string{"reconcile", "job-abc"}, strings.NewReader(""), &stdout, &stderr, rt.deps("/tmp/u", "/work/repo"))
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if len(rt.requests) != 0 || rt.spawnCalls != 0 {
+			t.Fatalf("malformed CLI must not contact or spawn daemon: reqs=%d spawns=%d", len(rt.requests), rt.spawnCalls)
+		}
+	})
 }

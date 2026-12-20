@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"euler/internal/llm"
@@ -86,8 +87,13 @@ func (e *Engine) workerClaimWork(id string) (bool, error) {
 		case "paused", "recovery", "cancelled":
 			return nil
 		}
+		if engineHasRecoveryLease(st, a.ID) {
+			a.Status = "recovery"
+			a.Updated = ts
+			return nil
+		}
 
-		if a.Pending != nil {
+		if a.Pending != nil && a.Status != "waiting_user" {
 			// Resuming a previously started turn; user message is already in History.
 			a.Status = "running"
 			a.Updated = ts
@@ -112,39 +118,27 @@ func (e *Engine) workerClaimWork(id string) (bool, error) {
 			return nil
 		}
 
-		env := a.Inbox[0]
-		a.Inbox = a.Inbox[1:]
+		idx, ok := workerPickNextEnvelope(st, a)
+		if !ok {
+			if a.Status == "queued" {
+				a.Status = "waiting_user"
+				a.Updated = ts
+			}
+			return nil
+		}
+
+		env := a.Inbox[idx]
+		a.Inbox = append(a.Inbox[:idx], a.Inbox[idx+1:]...)
 		envCopy := env
 		a.Pending = &envCopy
 
-		if a.Role == Leader {
-			if a.TaskID == "" && st.Project != "" {
-				a.Project = st.Project
-				if p := e.engineProjectPath(st.Project); p != "" {
-					a.Path = p
-				}
-			}
-			if env.TaskID != "" {
-				a.TaskID = env.TaskID
-			} else if env.Kind == "user" && a.TaskID != "" {
-				if t := st.Tasks[a.TaskID]; t == nil || engineIsTerminalStatus(t.Status) || engineIsLeaderScratchTask(t) {
-					a.TaskID = ""
-				}
-			}
-		} else if env.TaskID != "" {
-			a.TaskID = env.TaskID
-		}
-
-		if a.TaskID != "" {
-			if t := st.Tasks[a.TaskID]; t != nil {
-				if t.Status == "queued" || t.Status == "paused" {
-					t.Status = "running"
-				}
-				if engineHasReadOnlyPrefix(env.Text) {
-					t.ReadOnly = true
-				}
+		if a.Role == Leader && a.TaskID == "" && st.Project != "" {
+			a.Project = st.Project
+			if p := e.engineProjectPath(st.Project); p != "" {
+				a.Path = p
 			}
 		}
+		workerApplyTaskBinding(st, a, env)
 
 		a.History = append(a.History, llm.Message{
 			Role:    "user",
@@ -170,6 +164,7 @@ func (e *Engine) workerClaimWork(id string) (bool, error) {
 }
 
 func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSlot) {
+	defer e.endEdit(id)
 	lastCompactedLen := -1
 
 	for {
@@ -224,7 +219,14 @@ func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSl
 		sys := e.workerSystem(a)
 		toolDefs := e.workerTools(a)
 
-		reply, chatErr := e.planner.Chat(chatCtx, a, sys, toolDefs, func(string) {})
+		liveGen := e.live.begin(id)
+		reply, chatErr := e.planner.Chat(chatCtx, a, sys, toolDefs, func(delta string) {
+			if delta == "" {
+				return
+			}
+			e.live.append(id, liveGen, delta)
+		})
+		e.live.clearIfGen(id, liveGen)
 		e.workerSetChatCancel(slot, nil)
 		chatCancel()
 
@@ -336,7 +338,7 @@ func (e *Engine) workerCompleteAnswer(id string, reply llm.Message) {
 		}
 
 		if a.Role == Leader && a.TaskID != "" {
-			if t := st.Tasks[a.TaskID]; engineIsLeaderScratchTask(t) {
+			if t := st.Tasks[a.TaskID]; engineIsLeaderScratchTask(t) && !workerInboxHasTask(a.Inbox, a.TaskID) {
 				if (t.Status == "running" || t.Status == "queued") && len(t.Members) <= 1 {
 					t.Status = "completed"
 				}
@@ -345,7 +347,9 @@ func (e *Engine) workerCompleteAnswer(id string, reply llm.Message) {
 		}
 
 		if len(a.Inbox) > 0 && a.Status != "paused" && a.Status != "cancelled" && a.Status != "recovery" {
-			a.Status = "queued"
+			if _, ok := workerPickNextEnvelope(st, a); ok {
+				a.Status = "queued"
+			}
 		}
 		return nil
 	})
@@ -383,7 +387,7 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 				Role:       "tool",
 				ToolCallID: call.ID,
 				Name:       call.Function.Name,
-				Content:    "skipped: user or peer steered the conversation",
+				Content:    "skipped: user steered the conversation",
 			})
 			continue
 		}
@@ -473,7 +477,7 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 			suspended = true
 		} else if afterA.Status == "paused" {
 			pausedMidBatch = true
-		} else if len(afterA.Inbox) > 0 && !suspended {
+		} else if engineInboxHasUserOrAnswer(afterA.Inbox) && !suspended {
 			steered = true
 		}
 	}
@@ -504,8 +508,11 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 			if a.Status == "running" {
 				a.Status = "waiting_peer"
 			}
-			// Prevent lost wake if a peer/handoff arrived while suspending.
+			// Prevent lost wake if a peer/handoff arrived while suspending in waiting_peer,
+			// or if a user answer arrived while suspending in waiting_user.
 			if a.Status == "waiting_peer" && len(a.Inbox) > 0 {
+				a.Status = "queued"
+			} else if a.Status == "waiting_user" && engineInboxHasUserOrAnswer(a.Inbox) {
 				a.Status = "queued"
 			}
 			continueTurn = false
@@ -518,23 +525,26 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 			return nil
 		}
 
-		// Apply cooperative mid-turn steering at the clean post-tool-output boundary.
+		// Apply cooperative mid-turn user steering at the clean post-tool-output boundary.
+		// Non-user peer messages remain queued in Inbox for subsequent turns.
 		if len(a.Inbox) > 0 {
+			remaining := make([]Envelope, 0, len(a.Inbox))
 			for _, steerEnv := range a.Inbox {
-				workerApplyReadOnlySteering(st, a, steerEnv)
-				a.History = append(a.History, llm.Message{
-					Role:    "user",
-					Content: workerFormatEnvelope(steerEnv),
-				})
-				if steerEnv.From != "user" {
-					a.Transcript = append(a.Transcript, Line{
-						Kind: "peer",
-						Text: workerFormatPeerTranscript(steerEnv),
-						At:   ts,
+				if steerEnv.Kind == "answer" || engineIsUserEnvelope(steerEnv) {
+					workerApplyReadOnlySteering(st, a, steerEnv)
+					a.History = append(a.History, llm.Message{
+						Role:    "user",
+						Content: workerFormatEnvelope(steerEnv),
 					})
+				} else {
+					remaining = append(remaining, steerEnv)
 				}
 			}
-			a.Inbox = nil
+			if len(remaining) == 0 {
+				a.Inbox = nil
+			} else {
+				a.Inbox = remaining
+			}
 		}
 
 		continueTurn = a.Status == "running"
@@ -570,6 +580,111 @@ func workerApplyReadOnlySteering(st *State, a *Agent, env Envelope) {
 			}
 		}
 	}
+}
+
+// workerPickNextEnvelope selects the next claimable inbox envelope.
+// Pending question answers are always consumed before peer messages.
+// Unresolved waiting_user sessions (or agents with an unanswered question)
+// never progress on peer input.
+func workerPickNextEnvelope(st *State, a *Agent) (int, bool) {
+	if a == nil || len(a.Inbox) == 0 {
+		return -1, false
+	}
+
+	for i, env := range a.Inbox {
+		if env.Kind == "answer" {
+			return i, true
+		}
+	}
+
+	if a.Status == "waiting_user" || engineHasUnansweredQuestion(st, a.ID) {
+		for i, env := range a.Inbox {
+			if engineIsUserEnvelope(env) {
+				return i, true
+			}
+		}
+		return -1, false
+	}
+
+	return 0, true
+}
+
+// workerApplyTaskBinding updates Agent.TaskID ONLY on explicit user assignments,
+// delegations, or question answers linked to the same task. Cross-group peer
+// messages, handoffs, questions, and decision copies never rebind TaskID, and
+// active READONLY tasks are preserved.
+func workerApplyTaskBinding(st *State, a *Agent, env Envelope) {
+	if a == nil {
+		return
+	}
+	switch {
+	case env.Kind == "delegate":
+		if env.TaskID != "" {
+			a.TaskID = env.TaskID
+		}
+
+	case env.From == "user" && (env.Kind == "" || env.Kind == "user"):
+		if env.TaskID != "" {
+			a.TaskID = env.TaskID
+		} else if a.Role == Leader && a.TaskID != "" {
+			if t := st.Tasks[a.TaskID]; t == nil || engineIsTerminalStatus(t.Status) {
+				a.TaskID = ""
+			}
+		}
+
+	case env.Kind == "answer":
+		if env.TaskID != "" {
+			if a.TaskID == "" {
+				if workerAnswerLinksToTask(st, a, env) {
+					a.TaskID = env.TaskID
+				}
+			} else if a.TaskID == env.TaskID {
+				// Linked to the same task; preserve current binding.
+			}
+		}
+	}
+
+	if a.TaskID != "" {
+		if t := st.Tasks[a.TaskID]; t != nil {
+			if t.Status == "queued" || t.Status == "paused" {
+				t.Status = "running"
+			}
+			if (env.From == "user" || env.Kind == "delegate") && engineHasReadOnlyPrefix(env.Text) {
+				t.ReadOnly = true
+			}
+		}
+	}
+}
+
+func workerAnswerLinksToTask(st *State, a *Agent, env Envelope) bool {
+	if st == nil || a == nil || env.TaskID == "" {
+		return false
+	}
+	t := st.Tasks[env.TaskID]
+	if t == nil {
+		return false
+	}
+	if a.Role == Leader && t.Owner != Leader {
+		return false
+	}
+	if env.ReplyTo != "" {
+		if q := st.Questions[env.ReplyTo]; q != nil {
+			return q.AgentID == a.ID && q.TaskID == env.TaskID
+		}
+	}
+	return t.Owner == a.ID || slices.Contains(t.Members, a.ID)
+}
+
+func workerInboxHasTask(inbox []Envelope, taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	for _, env := range inbox {
+		if env.TaskID == taskID {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) workerShouldAbortAfterCancel(id string, ctx context.Context) bool {
@@ -625,6 +740,12 @@ func (e *Engine) workerWakeQueuedOthers(excludeID string) {
 			case "paused", "recovery", "cancelled", "waiting_user":
 				continue
 			default:
+				if engineHasRecoveryLease(st, id) {
+					continue
+				}
+				if engineHasUnansweredQuestion(st, id) && !engineInboxHasUserOrAnswer(a.Inbox) {
+					continue
+				}
 				wakeIDs = append(wakeIDs, id)
 			}
 		}

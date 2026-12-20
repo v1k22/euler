@@ -162,10 +162,35 @@ func leasePathsOverlap(a, b string) bool {
 	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
-// leaseValidateHost validates a remote CLI inventory host name against policy.Hosts.
-func leaseValidateHost(host string, allowlist []string) error {
+// leasePathWithin reports whether target equals root or is a strict descendant
+// of root on a path separator boundary. Both arguments must be cleaned absolute paths.
+func leasePathWithin(root, target string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	root = filepath.Clean(root)
+	target = filepath.Clean(target)
+	if !filepath.IsAbs(root) || !filepath.IsAbs(target) {
+		return false
+	}
+	if target == root {
+		return true
+	}
+	if root == "/" {
+		return strings.HasPrefix(target, "/")
+	}
+	return strings.HasPrefix(target, root+"/")
+}
+
+// leaseValidateHostSyntax validates that host is a single safe remote inventory
+// machine identifier. It explicitly rejects wildcard targets ("all") and
+// multi-host strings (spaces, commas, etc.).
+func leaseValidateHostSyntax(host string) error {
 	if host == "" {
 		return errors.New("ultra lease: empty host")
+	}
+	if strings.EqualFold(host, "all") {
+		return fmt.Errorf("ultra lease: wildcard host %q is not permitted as a single leased machine", host)
 	}
 	if len(host) > 253 {
 		return fmt.Errorf("ultra lease: host %q exceeds maximum length", host)
@@ -180,10 +205,21 @@ func leaseValidateHost(host string, allowlist []string) error {
 			(c >= '0' && c <= '9') ||
 			c == '.' || c == '_' || c == '-'
 		if !valid {
-			return fmt.Errorf("ultra lease: invalid character in host %q", host)
+			return fmt.Errorf("ultra lease: invalid character in host %q (must be a single inventory host name)", host)
 		}
 	}
+	return nil
+}
+
+// leaseValidateHost validates a single remote CLI inventory host name against policy.Hosts.
+func leaseValidateHost(host string, allowlist []string) error {
+	if err := leaseValidateHostSyntax(host); err != nil {
+		return err
+	}
 	for _, allowed := range allowlist {
+		if strings.EqualFold(strings.TrimSpace(allowed), "all") {
+			continue
+		}
 		if allowed == host {
 			return nil
 		}
@@ -221,6 +257,9 @@ func leaseNormalizeSpec(spec leaseSpec) (leaseSpec, error) {
 		h := strings.TrimSpace(raw)
 		if h == "" {
 			return leaseSpec{}, fmt.Errorf("%w: empty host in set", errLeaseInvalidSpec)
+		}
+		if err := leaseValidateHostSyntax(h); err != nil {
+			return leaseSpec{}, err
 		}
 		if _, dup := hostSet[h]; !dup {
 			hostSet[h] = struct{}{}

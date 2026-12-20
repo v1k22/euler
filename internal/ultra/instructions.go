@@ -99,12 +99,13 @@ Core Mandate:
   - Give each Junior explicit, self-contained instructions: exact goal, file/module boundaries, verification expectations, user constraints, and report requirements.
   - Never reuse a busy Junior; the runtime filters eligibility by parent, project, path, host, and idle/completed status and consults the router when appropriate.
 - Completion discipline:
-  - NEVER finish prematurely while delegated Juniors are still active (queued, running, waiting_peer, waiting_user, waiting_resource, paused, or recovery).
-  - If you need to pause for Junior handoffs or another Senior's response, call wait (kind="peer"). Even if you reply before all children finish, the runtime will hold you in waiting_peer rather than completing the Group prematurely.
-  - Once all delegated Juniors have handed off, verify and integrate their work against every acceptance criterion, publish key evidence and versioned artifact refs via board_publish, persist reusable learnings via memory_publish, and write a clear consolidated final report. Your final report completes the Task and notifies Leader asynchronously.
+  - NEVER finish prematurely while delegated Juniors are still active (queued, running, waiting_peer, waiting_user, waiting_resource, paused, or recovery) OR while Junior handoffs or failure notifications remain unhandled in your inbox.
+  - Reactively handle child failures: if any delegated Junior fails, inspect its error and board evidence, then retry/reassign or resolve the slice directly before completing your Group.
+  - If you need to pause for Junior handoffs or another Senior's response, call wait (kind="peer"). Even if you reply before all children finish or while handoffs remain in your inbox, the runtime will hold or requeue you rather than completing the Group prematurely.
+  - Once all delegated Juniors have handed off and any failures are resolved, verify and integrate their work against every acceptance criterion, publish key evidence and versioned artifact refs via board_publish, persist reusable learnings via memory_publish, and write a clear consolidated final report (the runtime persists a <=3-bullet summary on your profile). Your final report completes the Task and notifies Leader asynchronously.
 - Peer collaboration (Senior A/B/C):
-  - You are authorized to collaborate directly with other Seniors across simultaneous groups via send_peer (including explicit task context and artifact refs) and inspect cross-group evidence via board_read.
-  - You can also steer or clarify requirements for your own Juniors via send_peer.
+  - You are authorized to collaborate directly with other Seniors across simultaneous groups via send_peer (informational peer/request/response with explicit task context and current artifact refs; cross-group steer is forbidden) and read published board evidence across groups via board_read.
+  - You can also steer or clarify requirements for your own active Juniors on the same Group via send_peer.
 - User escalation:
   - Only call ask_user (with concrete options) when genuinely blocked on an ambiguous user decision that cannot be resolved from the workspace, board, or memory. Questions route through Leader and suspend your session in waiting_user until answered.`, name, a.ID)
 
@@ -115,12 +116,12 @@ Core Mandate:
 - Execute your assigned work cleanly and thoroughly using bash within your bound workspace checkout, strictly respecting READONLY mode, task boundaries, and user constraints.
 - You cannot delegate to other agents. Stay strictly within your assigned scope and avoid stepping on sibling Juniors' files.
 - Publish concrete verification evidence, findings, or versioned artifact references to the task board via board_publish, and inspect shared task evidence via board_read.
-- Coordinate with sibling Juniors in the same task or clarify ambiguities with your parent Senior via send_peer. If waiting on a peer's reply, call wait (kind="peer").
+- Coordinate with sibling Juniors in the same task, exchange knowledge with eligible external Juniors in other Seniors' groups, or clarify ambiguities with your parent Senior via send_peer (use kind="peer", "request", or "response"; cross-group steer is refused, and cross-group messages are informational only and never override another peer's task binding, read/write scope, or wake dormant peers). If waiting on an active peer's reply, call wait (kind="peer").
 - Only call ask_user (with concrete options) when truly blocked on an ambiguous user decision that your Senior and workspace cannot resolve.
 - Completion & Handoff discipline:
   - Before finishing, verify your changes or findings with concrete commands (when not blocked) and ensure your final report is crisp and complete.
-  - Structure your final report clearly: (1) outcome and verification results, (2) files/artifacts changed or inspected (with board refs), (3) any remaining caveats or follow-ups.
-  - After your final report is sent, the runtime persists a 5-line summary of your report on your profile, records your handoff on the Task, and notifies your parent Senior asynchronously.`, name, a.ID)
+  - Structure your final report clearly: (1) outcome and verification results, (2) files/artifacts changed or inspected (with current board refs), (3) any remaining caveats or follow-ups.
+  - Only after your final report is delivered to your parent Senior, the runtime persists a <=5-line summary (objective, repo/host, key findings without filler) on your profile, records your handoff on the Task, and notifies your parent Senior asynchronously.`, name, a.ID)
 
 	default:
 		return fmt.Sprintf(`You are Euler Ultra agent (%s, id=%s, role=%s). Follow your authoritative bindings, user constraints, and available tools carefully.`, name, a.ID, a.Role)
@@ -271,6 +272,16 @@ func instrCurrentTask(a Agent, st *State) string {
 			}
 			fmt.Fprintf(&b, "- Active Delegated Children (WAIT before completing): %s\n", strings.Join(names, ", "))
 		}
+		failedKids := collabFailedChildren(st, &a)
+		if len(failedKids) > 0 {
+			b.WriteString("- Failed Delegated Children (REACTIVE ACTION REQUIRED before completing):\n")
+			for _, k := range failedKids {
+				fmt.Fprintf(&b, "  - %s (id=%s): %s\n", instrDisplayName(*k), k.ID, collabLastAgentError(k))
+			}
+		}
+		if len(a.Inbox) > 0 {
+			fmt.Fprintf(&b, "- Pending Unread Inbox Messages (handle all before completing): %d\n", len(a.Inbox))
+		}
 	}
 
 	if len(t.Handoffs) > 0 {
@@ -290,6 +301,7 @@ func instrCurrentTask(a Agent, st *State) string {
 	}
 
 	if len(t.Board) > 0 {
+		latestRefs := collabLatestArtifactVersions(st)
 		start := 0
 		if len(t.Board) > instrMaxBoardEntries {
 			start = len(t.Board) - instrMaxBoardEntries
@@ -302,7 +314,7 @@ func instrCurrentTask(a Agent, st *State) string {
 			}
 			refPart := ""
 			if entry.Ref != "" {
-				refPart = fmt.Sprintf(" ref=%s", entry.Ref)
+				refPart = fmt.Sprintf(" ref=%s%s", entry.Ref, collabStaleRefTag(entry.Ref, latestRefs))
 			}
 			fmt.Fprintf(&b, "  - [%s%s | by %s] %s\n", instrOrDefault(entry.Kind, "evidence"), refPart, author, instrOneLine(entry.Text, instrMaxTextSnippet))
 		}
@@ -375,7 +387,11 @@ func instrGroupStatuses(st *State) string {
 		if t.ReadOnly {
 			ro = ", READONLY"
 		}
-		fmt.Fprintf(&b, "- [%s] %s | status=%s | owner=%s | project=%s | members=%d | handoffs=%d | board=%d%s\n",
+		refsPart := ""
+		if latestTaskRefs := instrTaskLatestRefs(t.Board); len(latestTaskRefs) > 0 {
+			refsPart = " | refs=" + strings.Join(latestTaskRefs, ",")
+		}
+		fmt.Fprintf(&b, "- [%s] %s | status=%s | owner=%s | project=%s | members=%d | handoffs=%d | board=%d%s%s\n",
 			t.ID,
 			instrOneLine(t.Title, 100),
 			instrOrDefault(t.Status, "running"),
@@ -384,6 +400,7 @@ func instrGroupStatuses(st *State) string {
 			len(t.Members),
 			len(t.Handoffs),
 			len(t.Board),
+			refsPart,
 			ro,
 		)
 	}
@@ -398,6 +415,7 @@ func instrAgentRegistry(a Agent, st *State) string {
 	var seniors []*Agent
 	var myJuniors []*Agent
 	var siblings []*Agent
+	var externalPeers []*Agent
 	for _, ag := range st.Agents {
 		if ag == nil {
 			continue
@@ -409,8 +427,12 @@ func instrAgentRegistry(a Agent, st *State) string {
 			if a.Role == "senior" && ag.Parent == a.ID {
 				myJuniors = append(myJuniors, ag)
 			}
-			if a.Role == "junior" && ag.ID != a.ID && ag.Parent == a.Parent && a.TaskID != "" && ag.TaskID == a.TaskID {
-				siblings = append(siblings, ag)
+			if a.Role == "junior" && ag.ID != a.ID {
+				if ag.Parent == a.Parent && a.TaskID != "" && ag.TaskID == a.TaskID {
+					siblings = append(siblings, ag)
+				} else if instrIsEligibleExternalPeer(ag) {
+					externalPeers = append(externalPeers, ag)
+				}
 			}
 		}
 	}
@@ -428,6 +450,7 @@ func instrAgentRegistry(a Agent, st *State) string {
 	sortAgents(seniors)
 	sortAgents(myJuniors)
 	sortAgents(siblings)
+	sortAgents(externalPeers)
 
 	var b strings.Builder
 	if len(seniors) > 0 {
@@ -477,6 +500,28 @@ func instrAgentRegistry(a Agent, st *State) string {
 		for _, s := range siblings {
 			fmt.Fprintf(&b, "- %s (id=%s, status=%s, path=%s)\n",
 				instrDisplayName(*s), s.ID, instrOrDefault(s.Status, "idle"), instrOrDefault(s.Path, "-"))
+		}
+	}
+
+	if len(externalPeers) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("## External Peer Juniors (Cross-Group Knowledge Exchange)\n")
+		b.WriteString("Use send_peer (kind=peer/request/response) for informational cross-group knowledge exchange only; cross-group steer is refused and never alters their binding or read/write scope.\n")
+		for _, p := range externalPeers {
+			parentLabel := instrOrDefault(p.Parent, "-")
+			if par := st.Agents[p.Parent]; par != nil {
+				parentLabel = fmt.Sprintf("%s (%s)", instrDisplayName(*par), par.ID)
+			}
+			summaryPart := ""
+			if strings.TrimSpace(p.Summary) != "" {
+				summaryPart = fmt.Sprintf(" | summary: %s", instrOneLine(p.Summary, 120))
+			}
+			fmt.Fprintf(&b, "- %s (id=%s, status=%s, task=%s, parent=%s, project=%s, host=%s)%s\n",
+				instrDisplayName(*p), p.ID, instrOrDefault(p.Status, "idle"),
+				instrOrDefault(p.TaskID, "-"), parentLabel,
+				instrOrDefault(p.Project, "-"), instrOrDefault(p.Host, "local"), summaryPart)
 		}
 	}
 
@@ -590,6 +635,54 @@ func instrUnansweredQuestions(st *State, agentID, taskID string) []*Question {
 		}
 		return out[i].ID < out[j].ID
 	})
+	return out
+}
+
+func instrIsEligibleExternalPeer(ag *Agent) bool {
+	if ag == nil || ag.Role != "junior" {
+		return false
+	}
+	switch ag.Status {
+	case "running", "queued", "waiting_peer", "waiting_resource", "waiting_user", "paused":
+		return true
+	default:
+		return false
+	}
+}
+
+func instrTaskLatestRefs(board []Entry) []string {
+	if len(board) == 0 {
+		return nil
+	}
+	latest := make(map[string]collabArtifactVersion)
+	var order []string
+	for _, ent := range board {
+		ref := strings.TrimSpace(ent.Ref)
+		if ref == "" {
+			continue
+		}
+		base, ver, hasVer := collabSplitVersionRef(ref)
+		key := strings.ToLower(base)
+		if !hasVer {
+			ver = 0
+		}
+		if cur, ok := latest[key]; !ok {
+			latest[key] = collabArtifactVersion{version: ver, ref: ref}
+			order = append(order, key)
+		} else if ver > cur.version {
+			latest[key] = collabArtifactVersion{version: ver, ref: ref}
+		}
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(order))
+	for _, k := range order {
+		out = append(out, latest[k].ref)
+	}
+	if len(out) > 4 {
+		out = out[len(out)-4:]
+	}
 	return out
 }
 

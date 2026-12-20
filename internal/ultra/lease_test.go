@@ -480,3 +480,65 @@ func TestRecoverPersistedJobs(t *testing.T) {
 		return nil
 	})
 }
+
+func TestLeaseValidateHostRejectsWildcardAndMultiHost(t *testing.T) {
+	// Even if policy.Hosts mistakenly includes "all", it must never be accepted.
+	allowlist := []string{"all", "ALL", "gpu-node-1", "build.box_01"}
+
+	if err := leaseValidateHost("gpu-node-1", allowlist); err != nil {
+		t.Fatalf("expected valid allowlisted host to pass: %v", err)
+	}
+	if err := leaseValidateHost("build.box_01", allowlist); err != nil {
+		t.Fatalf("expected valid allowlisted host with dots/underscores to pass: %v", err)
+	}
+
+	rejected := []string{
+		"",
+		"all",
+		"ALL",
+		"All",
+		"gpu-node-1,build.box_01",
+		"gpu-node-1 build.box_01",
+		"gpu-node-1;id",
+		"*",
+		"-gpu-node-1",
+		"gpu-node-1/sub",
+		"unlisted-host",
+	}
+	for _, host := range rejected {
+		if err := leaseValidateHost(host, allowlist); err == nil {
+			t.Errorf("expected host %q to be rejected", host)
+		}
+	}
+
+	// leaseAcquire must also reject "all" and multi-host strings directly.
+	store := testOpenLeaseStore(t)
+	testSeedAgentAndTask(t, store, &Agent{ID: "sen-h", Role: "senior", Status: "running"}, nil)
+	for _, badHost := range []string{"all", "ALL", "h1,h2", "h1 h2"} {
+		if _, err := leaseAcquire(context.Background(), store, leaseSpec{
+			Owner: "sen-h",
+			Job:   "job-" + badHost,
+			Hosts: []string{badHost},
+		}); err == nil {
+			t.Errorf("expected leaseAcquire to reject host %q", badHost)
+		}
+	}
+}
+
+func TestLeasePathWithin(t *testing.T) {
+	if !leasePathWithin("/workspace/app", "/workspace/app") {
+		t.Error("exact root must be within itself")
+	}
+	if !leasePathWithin("/workspace/app", "/workspace/app/sub/dir") {
+		t.Error("child must be within root")
+	}
+	if leasePathWithin("/workspace/app", "/workspace/app-other") {
+		t.Error("sibling with shared prefix must NOT be within root")
+	}
+	if leasePathWithin("/workspace/app", "/workspace") {
+		t.Error("parent must NOT be within child")
+	}
+	if leasePathWithin("/workspace/app", "relative/sub") {
+		t.Error("relative path must NOT be within root")
+	}
+}

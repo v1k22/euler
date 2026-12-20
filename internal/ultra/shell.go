@@ -7,15 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unsafe"
 
+	"euler/internal/skills"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,7 +28,9 @@ const (
 	sandboxConfigMaxSize = 2 * 1024 * 1024 // 2 MiB max config payload over pipe
 	sandboxErrMaxSize    = 8 * 1024
 
-	shellMaxOutputBytes = 64 * 1024
+	shellMaxOutputBytes     = 64 * 1024
+	shellRemoteMaxJSONBytes = 4 * 1024 * 1024 // 4 MiB bounded JSON parse cap for remote CLI stdout
+	shellRemoteMaxErrBytes  = 64 * 1024       // 64 KiB bounded diagnostic stderr for remote CLI
 
 	// Landlock UAPI constants (Linux 5.13+ ABI v1 through v4).
 	landlockCreateRulesetVersion = 1 << 0
@@ -44,6 +50,20 @@ const (
 	landlockAccessFSMakeSym    uint64 = 1 << 12
 	landlockAccessFSRefer      uint64 = 1 << 13 // ABI v2 (Linux 5.19+)
 	landlockAccessFSTruncate   uint64 = 1 << 14 // ABI v3 (Linux 6.2+)
+
+	// Landlock access rights valid on non-directory inodes (files/devices).
+	// Passing directory-only rights on a non-directory fails with EINVAL on ABI v1+.
+	landlockFileAccessMask uint64 = landlockAccessFSExecute |
+		landlockAccessFSWriteFile |
+		landlockAccessFSReadFile |
+		landlockAccessFSTruncate
+
+	landlockReadOnlyDirMask uint64 = landlockAccessFSReadFile |
+		landlockAccessFSReadDir
+
+	landlockReadExecDirMask uint64 = landlockAccessFSReadFile |
+		landlockAccessFSReadDir |
+		landlockAccessFSExecute
 
 	landlockAccessNetBindTCP    uint64 = 1 << 0 // ABI v4 (Linux 6.7+)
 	landlockAccessNetConnectTCP uint64 = 1 << 1 // ABI v4 (Linux 6.7+)
@@ -71,20 +91,27 @@ const (
 
 // Test-overridable execution parameters (production defaults are safe and bounded).
 var (
-	shellCommandTimeout = 60 * time.Second
-	shellKillGrace      = 500 * time.Millisecond
-	shellReapGrace      = 2 * time.Second
-	shellSandboxProbeFn = sandboxCheckSupport
-	shellRemoteCmdFn    = shellBuildSSHCommand
+	shellCommandTimeout   = 60 * time.Second
+	shellRemoteWaitGrace  = 5 * time.Second
+	shellKillGrace        = 500 * time.Millisecond
+	shellReapGrace        = 2 * time.Second
+	shellSandboxProbeFn   = sandboxCheckSupport
+	shellDiscoverSkillsFn = func(workDir string) []skills.Skill {
+		return skills.DiscoverAll(workDir, os.Getenv("EULER_SKILLS_DIR"), false)
+	}
+	shellRemoteBinary = "remote"
+	shellRemoteCmdFn  = shellBuildRemoteCommand
 )
 
 type sandboxConfig struct {
-	BashPath   string   `json:"bash_path"`
-	WorkDir    string   `json:"work_dir"`
-	ScratchDir string   `json:"scratch_dir"`
-	Command    string   `json:"command"`
-	Env        []string `json:"env"`
-	ReadOnly   bool     `json:"read_only"`
+	BashPath       string   `json:"bash_path"`
+	WorkDir        string   `json:"work_dir"`
+	ScratchDir     string   `json:"scratch_dir"`
+	ReadOnlyPaths  []string `json:"read_only_paths,omitempty"`
+	ToolchainPaths []string `json:"toolchain_paths,omitempty"`
+	Command        string   `json:"command"`
+	Env            []string `json:"env"`
+	ReadOnly       bool     `json:"read_only"`
 }
 
 func init() {
@@ -94,7 +121,8 @@ func init() {
 }
 
 // runSandboxHelperAndExit executes inside the re-exec'd child process before
-// execve'ing bash. It locks the OS thread, applies Linux Landlock write
+// execve'ing bash. It locks the OS thread, opens the canonical workspace
+// directory without following a final symlink, applies Linux Landlock read/write
 // confinement and Seccomp-BPF network/read-only syscall filtering, and then
 // replaces the process image with bash. Any setup failure reports an error over
 // the CLOEXEC error pipe (fd 4) and exits fail-closed without running bash.
@@ -142,17 +170,27 @@ func runSandboxHelperAndExit() {
 	// Seccomp, and unix.Exec all apply to the exact thread that becomes bash.
 	runtime.LockOSThread()
 
-	if err := unix.Chdir(cfg.WorkDir); err != nil {
-		fail("chdir workspace: %v", err)
+	// Open the canonical workspace directory once with O_NOFOLLOW and reuse that
+	// exact fd for both fchdir and the Landlock workspace rule.
+	workFd, err := unix.Open(cfg.WorkDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		fail("open workspace: %v", err)
+	}
+	if err := unix.Fchdir(workFd); err != nil {
+		_ = unix.Close(workFd)
+		fail("fchdir workspace: %v", err)
 	}
 
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		_ = unix.Close(workFd)
 		fail("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
 	}
 
-	if err := sandboxApplyLandlock(cfg); err != nil {
+	if err := sandboxApplyLandlock(cfg, workFd); err != nil {
+		_ = unix.Close(workFd)
 		fail("landlock confinement failed: %v", err)
 	}
+	_ = unix.Close(workFd)
 
 	if err := sandboxApplySeccomp(cfg.ReadOnly); err != nil {
 		fail("seccomp confinement failed: %v", err)
@@ -187,15 +225,19 @@ func sandboxCheckSupport() error {
 	}
 	abi, err := sandboxLandlockABI()
 	if err != nil || abi < 1 {
-		return fmt.Errorf("linux landlock write confinement unavailable (abi=%d err=%v)", abi, err)
+		return fmt.Errorf("linux landlock confinement unavailable (abi=%d err=%v)", abi, err)
 	}
 	return nil
 }
 
 func sandboxHandledFSMask(abi int) uint64 {
-	// Handle all write/mutation access rights while leaving read/execute open so
-	// system binaries and shared libraries remain runnable.
-	mask := landlockAccessFSWriteFile |
+	// Handle read, execute, and all write/mutation rights so local children can
+	// access only explicitly allowlisted workspace, runtime/toolchain, and skill paths.
+	// On ABI v1 this stays strictly within bits 0..12 so ordinary reads and writes work.
+	mask := landlockAccessFSExecute |
+		landlockAccessFSWriteFile |
+		landlockAccessFSReadFile |
+		landlockAccessFSReadDir |
 		landlockAccessFSRemoveDir |
 		landlockAccessFSRemoveFile |
 		landlockAccessFSMakeChar |
@@ -214,7 +256,7 @@ func sandboxHandledFSMask(abi int) uint64 {
 	return mask
 }
 
-func sandboxApplyLandlock(cfg sandboxConfig) error {
+func sandboxApplyLandlock(cfg sandboxConfig, workFd int) error {
 	abi, err := sandboxLandlockABI()
 	if err != nil || abi < 1 {
 		return fmt.Errorf("landlock unsupported on kernel (abi=%d err=%v)", abi, err)
@@ -247,22 +289,121 @@ func sandboxApplyLandlock(cfg sandboxConfig) error {
 	rulesetFd := int(r1)
 	defer unix.Close(rulesetFd)
 
-	// Allow writing to /dev/null in both RW and READONLY modes so `2>/dev/null`
-	// works without permitting any filesystem writes.
-	fileWriteAccess := handledFS & (landlockAccessFSWriteFile | landlockAccessFSTruncate)
-	if err := sandboxAddPathRule(rulesetFd, "/dev/null", fileWriteAccess); err != nil {
+	readOnlyAccess := handledFS & landlockReadOnlyDirMask
+	readExecAccess := handledFS & landlockReadExecDirMask
+	rwDirAccess := handledFS &^ (landlockAccessFSMakeChar | landlockAccessFSMakeBlock)
+
+	// 1. Safe device nodes (required /dev/null supports both </dev/null and >/dev/null).
+	nullAccess := handledFS & (landlockAccessFSReadFile | landlockAccessFSWriteFile | landlockAccessFSTruncate)
+	if err := sandboxAddPathRule(rulesetFd, "/dev/null", nullAccess, true); err != nil {
 		return fmt.Errorf("landlock rule /dev/null: %w", err)
 	}
-
-	if !cfg.ReadOnly {
-		dirWriteAccess := handledFS &^ (landlockAccessFSMakeChar | landlockAccessFSMakeBlock)
-		if err := sandboxAddPathRule(rulesetFd, cfg.WorkDir, dirWriteAccess); err != nil {
-			return fmt.Errorf("landlock rule workspace: %w", err)
+	for _, dev := range []struct {
+		path   string
+		access uint64
+	}{
+		{"/dev/zero", handledFS & landlockAccessFSReadFile},
+		{"/dev/urandom", handledFS & landlockAccessFSReadFile},
+		{"/dev/random", handledFS & landlockAccessFSReadFile},
+		{"/dev/full", handledFS & (landlockAccessFSReadFile | landlockAccessFSWriteFile | landlockAccessFSTruncate)},
+		{"/dev/tty", handledFS & (landlockAccessFSReadFile | landlockAccessFSWriteFile)},
+	} {
+		if err := sandboxAddPathRule(rulesetFd, dev.path, dev.access, false); err != nil {
+			return fmt.Errorf("landlock rule %s: %w", dev.path, err)
 		}
-		if cfg.ScratchDir != "" {
-			if err := sandboxAddPathRule(rulesetFd, cfg.ScratchDir, dirWriteAccess); err != nil {
-				return fmt.Errorf("landlock rule scratch: %w", err)
-			}
+	}
+
+	// 2. Runtime and toolchain hierarchies (read + execute only).
+	for _, sysDir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"} {
+		if err := sandboxAddPathRule(rulesetFd, sysDir, readExecAccess, false); err != nil {
+			return fmt.Errorf("landlock rule %s: %w", sysDir, err)
+		}
+	}
+	if err := sandboxAddPathRule(rulesetFd, cfg.BashPath, readExecAccess, true); err != nil {
+		return fmt.Errorf("landlock rule bash %s: %w", cfg.BashPath, err)
+	}
+	for _, tcPath := range cfg.ToolchainPaths {
+		if err := sandboxAddPathRule(rulesetFd, tcPath, readExecAccess, false); err != nil {
+			return fmt.Errorf("landlock rule toolchain %s: %w", tcPath, err)
+		}
+	}
+
+	// 3. Minimal non-sensitive /etc config needed by glibc, dynamic linker, TLS, and git/go.
+	// Deliberately excludes /etc/environment, /etc/profile*, /etc/shadow, /etc/ssh, etc.
+	for _, etcPath := range []string{
+		"/etc/ld.so.cache",
+		"/etc/ld.so.conf",
+		"/etc/ld.so.conf.d",
+		"/etc/ld.so.preload",
+		"/etc/localtime",
+		"/etc/timezone",
+		"/etc/nsswitch.conf",
+		"/etc/passwd",
+		"/etc/group",
+		"/etc/hosts",
+		"/etc/protocols",
+		"/etc/services",
+		"/etc/resolv.conf",
+		"/etc/gai.conf",
+		"/etc/ssl",
+		"/etc/ca-certificates",
+		"/etc/ca-certificates.conf",
+		"/etc/pki",
+		"/etc/alternatives",
+		"/etc/terminfo",
+		"/etc/mime.types",
+		"/etc/magic",
+		"/etc/magic.mime",
+	} {
+		if err := sandboxAddPathRule(rulesetFd, etcPath, readOnlyAccess, false); err != nil {
+			return fmt.Errorf("landlock rule %s: %w", etcPath, err)
+		}
+	}
+
+	// 4. Safe non-secret kernel/CPU metadata needed by Go/Python/coreutils runtimes.
+	// Deliberately excludes /proc root and /proc/<pid>/environ.
+	for _, metaPath := range []string{
+		"/proc/cpuinfo",
+		"/proc/meminfo",
+		"/proc/stat",
+		"/proc/version",
+		"/proc/filesystems",
+		"/proc/sys/kernel/osrelease",
+		"/proc/sys/kernel/ngroups_max",
+		"/proc/sys/vm/overcommit_memory",
+		"/sys/devices/system/cpu",
+		"/sys/kernel/mm/transparent_hugepage",
+		"/sys/fs/cgroup",
+	} {
+		if err := sandboxAddPathRule(rulesetFd, metaPath, readOnlyAccess, false); err != nil {
+			return fmt.Errorf("landlock rule %s: %w", metaPath, err)
+		}
+	}
+
+	// 5. Explicit read-only skill files and skill directories.
+	for _, skillPath := range cfg.ReadOnlyPaths {
+		if err := sandboxAddPathRule(rulesetFd, skillPath, readOnlyAccess, false); err != nil {
+			return fmt.Errorf("landlock rule skill %s: %w", skillPath, err)
+		}
+	}
+
+	// 6. Bound workspace directory (exact fd used for fchdir).
+	workAccess := rwDirAccess
+	if cfg.ReadOnly {
+		workAccess = readExecAccess
+	}
+	if err := sandboxAddFdRule(rulesetFd, workFd, workAccess, true); err != nil {
+		return fmt.Errorf("landlock rule workspace: %w", err)
+	}
+
+	// 7. Private per-command scratch directory.
+	if cfg.ScratchDir != "" {
+		scratchAccess := rwDirAccess
+		if cfg.ReadOnly {
+			scratchAccess = readOnlyAccess
+		}
+		if err := sandboxAddPathRule(rulesetFd, cfg.ScratchDir, scratchAccess, true); err != nil {
+			return fmt.Errorf("landlock rule scratch: %w", err)
 		}
 	}
 
@@ -272,13 +413,34 @@ func sandboxApplyLandlock(cfg sandboxConfig) error {
 	return nil
 }
 
-func sandboxAddPathRule(rulesetFd int, targetPath string, allowedAccess uint64) error {
+func sandboxAddPathRule(rulesetFd int, targetPath string, allowedAccess uint64, required bool) error {
+	if targetPath == "" || allowedAccess == 0 {
+		return nil
+	}
 	fd, err := unix.Open(targetPath, unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if !required && (errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)) {
+			return nil
+		}
 		return err
 	}
 	defer unix.Close(fd)
 
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	isDir := (st.Mode & unix.S_IFMT) == unix.S_IFDIR
+	return sandboxAddFdRule(rulesetFd, fd, allowedAccess, isDir)
+}
+
+func sandboxAddFdRule(rulesetFd, fd int, allowedAccess uint64, isDir bool) error {
+	if !isDir {
+		allowedAccess &= landlockFileAccessMask
+	}
+	if allowedAccess == 0 {
+		return nil
+	}
 	rule := unix.LandlockPathBeneathAttr{
 		Allowed_access: allowedAccess,
 		Parent_fd:      int32(fd),
@@ -310,8 +472,8 @@ func sandboxNativeAuditArch() (uint32, error) {
 }
 
 func sandboxDenySyscalls(readOnly bool) []uint32 {
-	// Block all network connection/serving, host Unix socket connections, io_uring
-	// bypass, and namespace/ptrace escape primitives for local child commands.
+	// Block local child network connections/listening, host Unix socket connections,
+	// io_uring bypass, and namespace/ptrace escape primitives.
 	deny := []uint32{
 		unix.SYS_CONNECT,
 		unix.SYS_BIND,
@@ -333,8 +495,8 @@ func sandboxDenySyscalls(readOnly bool) []uint32 {
 		return deny
 	}
 
-	// Defense-in-depth for READONLY mode (notably closes Landlock ABI v1's
-	// missing truncate(2) interception and blocks all metadata/fs mutation syscalls).
+	// Defense-in-depth for READONLY mode (closes Landlock ABI v1's missing
+	// truncate(2) interception and blocks metadata/fs mutation syscalls).
 	deny = append(deny,
 		unix.SYS_TRUNCATE,
 		unix.SYS_FTRUNCATE,
@@ -454,7 +616,7 @@ func sandboxApplySeccomp(readOnly bool) error {
 	return nil
 }
 
-// shellLimitedBuffer captures combined stdout/stderr up to a strict byte limit.
+// shellLimitedBuffer captures output up to a strict byte limit.
 type shellLimitedBuffer struct {
 	mu        sync.Mutex
 	buf       bytes.Buffer
@@ -486,6 +648,14 @@ func (b *shellLimitedBuffer) snapshot() (string, bool) {
 	return b.buf.String(), b.truncated
 }
 
+func (b *shellLimitedBuffer) snapshotBytes() ([]byte, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out, b.truncated
+}
+
 // shellBuildLocalEnv constructs a clean allowlisted environment for local
 // sandboxed child processes. It NEVER inherits os.Environ(), ensuring zero user
 // API keys, tokens, SSH sockets, or host credentials reach child commands, and
@@ -500,7 +670,7 @@ func shellBuildLocalEnv(workDir, scratchDir string, readOnly bool) []string {
 
 	parentDir := filepath.Dir(workDir)
 	env := []string{
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=" + homeDir,
 		"TMPDIR=" + tmpDir,
 		"TEMP=" + tmpDir,
@@ -521,6 +691,7 @@ func shellBuildLocalEnv(workDir, scratchDir string, readOnly bool) []string {
 		"SSH_ASKPASS=/bin/false",
 		"GIT_SSH=/bin/false",
 		"GIT_SSH_COMMAND=/bin/false",
+		"GOTOOLCHAIN=local",
 		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, "xdg-config"),
 		"XDG_CACHE_HOME=" + filepath.Join(homeDir, "xdg-cache"),
 		"XDG_DATA_HOME=" + filepath.Join(homeDir, "xdg-data"),
@@ -531,11 +702,11 @@ func shellBuildLocalEnv(workDir, scratchDir string, readOnly bool) []string {
 	return env
 }
 
-// shellBuildRemoteEnv builds a minimal environment for the remote CLI client
-// (ssh) without passing LLM API keys, cloud tokens, or unrelated user env vars.
+// shellBuildRemoteEnv builds a minimal environment for the local `remote` CLI
+// client without passing LLM API keys, cloud tokens, or unrelated user env vars.
 func shellBuildRemoteEnv() []string {
 	env := []string{
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"LANG=C.UTF-8",
 		"LC_ALL=C.UTF-8",
 		"TERM=dumb",
@@ -553,29 +724,160 @@ func shellPOSIXQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func shellBuildSSHCommand(host, remotePath, command string) (*exec.Cmd, error) {
-	sshPath, err := exec.LookPath("ssh")
+// shellWrapRemoteWorkdir ensures that changing into remotePath succeeds before
+// any line of an arbitrary multiline command can execute.
+func shellWrapRemoteWorkdir(remotePath, command string) string {
+	return fmt.Sprintf("cd -- %s || exit $?\n%s", shellPOSIXQuote(remotePath), command)
+}
+
+func shellEffectiveTimeout(ctx context.Context) time.Duration {
+	timeout := shellCommandTimeout
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			rem := time.Until(deadline)
+			if rem < timeout {
+				timeout = rem
+			}
+		}
+	}
+	if timeout < time.Second {
+		return time.Second
+	}
+	return timeout
+}
+
+// shellBuildRemoteCommand builds the installed `remote exec <host> <command> <timeout>`
+// inventory CLI invocation for a single allowlisted machine.
+// NOTE: Remote execution provides exclusive host leasing only; it provides NO
+// remote filesystem sandbox, READONLY enforcement, or remote network isolation.
+func shellBuildRemoteCommand(host, remotePath, command string, timeout time.Duration) (*exec.Cmd, error) {
+	if err := leaseValidateHostSyntax(host); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(remotePath) == "" || !filepath.IsAbs(remotePath) || strings.ContainsAny(remotePath, "\x00\r\n") {
+		return nil, fmt.Errorf("ultra shell: invalid remote workdir %q", remotePath)
+	}
+	remoteBin, err := exec.LookPath(shellRemoteBinary)
 	if err != nil {
-		return nil, fmt.Errorf("ultra shell: remote CLI exec requires ssh: %w", err)
+		return nil, fmt.Errorf("ultra shell: remote CLI %q not found: %w", shellRemoteBinary, err)
 	}
-	remoteScript := command
-	if remotePath != "" {
-		remoteScript = fmt.Sprintf("cd -- %s && %s", shellPOSIXQuote(remotePath), command)
+
+	timeoutSecs := int(math.Ceil(timeout.Seconds()))
+	if timeoutSecs < 1 {
+		timeoutSecs = 1
 	}
+
+	remoteScript := shellWrapRemoteWorkdir(filepath.Clean(remotePath), command)
 	args := []string{
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=15",
-		"-o", "ForwardAgent=no",
-		"-o", "ForwardX11=no",
-		"-o", "ClearAllForwardings=yes",
-		"-o", "RequestTTY=no",
-		"--",
+		"exec",
 		host,
 		remoteScript,
+		strconv.Itoa(timeoutSecs),
 	}
-	cmd := exec.Command(sshPath, args...)
+	cmd := exec.Command(remoteBin, args...)
 	cmd.Env = shellBuildRemoteEnv()
 	return cmd, nil
+}
+
+type remoteExecResult struct {
+	System   string `json:"system"`
+	Status   string `json:"status"`
+	ExitCode *int   `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+}
+
+// shellParseRemoteOutput strictly parses the `remote exec` CLI stdout format:
+//
+//	SUMMARY: {"host":"ok"}
+//	[{"system":"host","status":"ok"|"timeout"|"failed"|"error","exit_code":0,"stdout":"...","stderr":"..."}]
+//
+// It verifies that exactly expectedHost appears in both the SUMMARY line and the
+// JSON result array, and that both statuses are valid and agree.
+func shellParseRemoteOutput(expectedHost string, rawStdout []byte) (remoteExecResult, error) {
+	text := strings.TrimSpace(string(rawStdout))
+	if text == "" {
+		return remoteExecResult{}, errors.New("empty remote CLI output")
+	}
+	firstLine := text
+	rest := ""
+	if nl := strings.IndexByte(text, '\n'); nl >= 0 {
+		firstLine = text[:nl]
+		rest = strings.TrimSpace(text[nl+1:])
+	}
+	firstLine = strings.TrimSpace(firstLine)
+	if !strings.HasPrefix(firstLine, "SUMMARY:") {
+		return remoteExecResult{}, fmt.Errorf("unexpected remote CLI header %q (want SUMMARY: ...)", firstLine)
+	}
+	if rest == "" {
+		return remoteExecResult{}, errors.New("missing JSON result array after SUMMARY line")
+	}
+	summaryRaw := strings.TrimSpace(strings.TrimPrefix(firstLine, "SUMMARY:"))
+
+	var summary map[string]string
+	if err := shellDecodeSingleJSON([]byte(summaryRaw), &summary); err != nil {
+		return remoteExecResult{}, fmt.Errorf("invalid remote SUMMARY JSON: %w", err)
+	}
+	if len(summary) != 1 {
+		return remoteExecResult{}, fmt.Errorf("remote SUMMARY reported %d hosts, expected exactly 1 (%q)", len(summary), expectedHost)
+	}
+	summaryStatusRaw, ok := summary[expectedHost]
+	if !ok {
+		return remoteExecResult{}, fmt.Errorf("remote SUMMARY host mismatch (expected %q)", expectedHost)
+	}
+	summaryStatus := strings.ToLower(strings.TrimSpace(summaryStatusRaw))
+
+	var results []remoteExecResult
+	if err := shellDecodeSingleJSON([]byte(rest), &results); err != nil {
+		return remoteExecResult{}, fmt.Errorf("invalid remote result JSON array: %w", err)
+	}
+	if len(results) != 1 {
+		return remoteExecResult{}, fmt.Errorf("remote CLI returned %d host results, expected exactly 1 (%q)", len(results), expectedHost)
+	}
+
+	res := results[0]
+	if res.System != expectedHost {
+		return remoteExecResult{}, fmt.Errorf("remote result host %q does not match leased host %q", res.System, expectedHost)
+	}
+	res.Status = strings.ToLower(strings.TrimSpace(res.Status))
+	switch res.Status {
+	case "ok", "timeout", "failed", "error":
+	default:
+		return remoteExecResult{}, fmt.Errorf("unsupported remote status %q for host %q", res.Status, expectedHost)
+	}
+	if summaryStatus != res.Status {
+		return remoteExecResult{}, fmt.Errorf("remote SUMMARY status %q disagrees with result status %q for host %q", summaryStatus, res.Status, expectedHost)
+	}
+	return res, nil
+}
+
+func shellDecodeSingleJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing data after JSON payload")
+	}
+	return nil
+}
+
+func shellCombineRemoteStreams(stdout, stderr string) (string, bool) {
+	buf := &shellLimitedBuffer{limit: shellMaxOutputBytes}
+	if stdout != "" {
+		_, _ = io.WriteString(buf, stdout)
+	}
+	if stderr != "" {
+		if stdout != "" && !strings.HasSuffix(stdout, "\n") {
+			_, _ = io.WriteString(buf, "\n")
+		}
+		_, _ = io.WriteString(buf, stderr)
+	}
+	return buf.snapshot()
 }
 
 func shellFormatOutput(exitCode int, output string, truncated, timedOut bool) string {
@@ -604,9 +906,11 @@ func (e *Engine) recoverShellJobs() error {
 	return recoverPersistedJobs(e.store)
 }
 
-// shell validates the agent, active task, workspace/host bindings, and leases,
-// then executes command under Linux Landlock + Seccomp confinement (local) or
-// allowlisted exclusive-lease remote CLI exec (remote).
+// shell validates the agent, active task, project/workspace/host bindings, and
+// resource leases, revalidates bindings after lease acquisition, and executes:
+//   - Local commands under Linux Landlock (read+write) and Seccomp-BPF confinement.
+//   - Remote commands via the installed `remote exec` inventory CLI under exclusive
+//     host leasing (with NO claimed remote filesystem sandbox or network isolation).
 func (e *Engine) shell(ctx context.Context, a Agent, command string) (string, error) {
 	if e == nil || e.store == nil {
 		return "", errors.New("ultra shell: engine store is nil")
@@ -615,11 +919,43 @@ func (e *Engine) shell(ctx context.Context, a Agent, command string) (string, er
 }
 
 type shellValidatedTarget struct {
-	agentID  string
-	taskID   string
-	readOnly bool
-	host     string
-	workDir  string
+	agentID     string
+	taskID      string
+	readOnly    bool
+	host        string
+	projectRoot string
+	workDir     string
+}
+
+func shellResolveProjectRoot(policy Policy, projectID string) (string, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return "", nil
+	}
+	var rawRoot string
+	if mapped, ok := policy.Projects[projectID]; ok && strings.TrimSpace(mapped) != "" {
+		rawRoot = strings.TrimSpace(mapped)
+	} else if filepath.IsAbs(projectID) {
+		rawRoot = projectID
+	} else {
+		return "", fmt.Errorf("ultra shell: unknown project %q", projectID)
+	}
+
+	canonRoot, err := leaseCanonicalPath(rawRoot)
+	if err != nil {
+		return "", fmt.Errorf("ultra shell: invalid project root %q: %w", projectID, err)
+	}
+	if canonRoot == "/" {
+		return "", errors.New("ultra shell: refusing filesystem root / as project root")
+	}
+	fi, err := os.Stat(canonRoot)
+	if err != nil {
+		return "", fmt.Errorf("ultra shell: project root unavailable: %w", err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("ultra shell: project root %q is not a directory", canonRoot)
+	}
+	return canonRoot, nil
 }
 
 func shellValidateContext(store *Store, policy Policy, a Agent, command string) (shellValidatedTarget, error) {
@@ -635,8 +971,9 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 	}
 
 	var (
-		ag   Agent
-		task Task
+		ag           Agent
+		task         Task
+		stateProject string
 	)
 	if err := store.View(func(st *State) error {
 		if st.Agents == nil || st.Agents[agentID] == nil {
@@ -661,6 +998,7 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 		case "completed", "failed", "cancelled", "paused", "recovery":
 			return fmt.Errorf("ultra shell: task %q is not active (status=%q)", task.ID, task.Status)
 		}
+		stateProject = strings.TrimSpace(st.Project)
 		return nil
 	}); err != nil {
 		return shellValidatedTarget{}, err
@@ -674,21 +1012,63 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 			return shellValidatedTarget{}, err
 		}
 		if task.ReadOnly {
-			return shellValidatedTarget{}, fmt.Errorf("ultra shell: remote host %q does not support safe READONLY confinement; refusing remote execution", host)
+			return shellValidatedTarget{}, fmt.Errorf("ultra shell: remote host %q does not provide safe READONLY confinement; refusing remote execution", host)
+		}
+		if rawPath == "" {
+			return shellValidatedTarget{}, errors.New("ultra shell: remote workspace path is required")
 		}
 		if strings.ContainsAny(rawPath, "\x00\r\n") {
 			return shellValidatedTarget{}, errors.New("ultra shell: remote path contains unsafe control characters")
+		}
+		if !filepath.IsAbs(rawPath) {
+			return shellValidatedTarget{}, fmt.Errorf("ultra shell: remote workspace path %q must be absolute", rawPath)
+		}
+		cleanRemote := filepath.Clean(rawPath)
+		if cleanRemote == "/" {
+			return shellValidatedTarget{}, errors.New("ultra shell: refusing to bind filesystem root / as remote workspace")
 		}
 		return shellValidatedTarget{
 			agentID:  agentID,
 			taskID:   task.ID,
 			readOnly: false,
 			host:     host,
-			workDir:  rawPath,
+			workDir:  cleanRemote,
 		}, nil
 	}
 
-	// Local execution: strictly bind to an existing canonical directory checkout.
+	// Local execution: resolve authoritative project root and prevent canonical
+	// symlink escapes from the active/bound project.
+	var agRoot, taskRoot string
+	if p := strings.TrimSpace(ag.Project); p != "" {
+		var err error
+		agRoot, err = shellResolveProjectRoot(policy, p)
+		if err != nil {
+			return shellValidatedTarget{}, err
+		}
+	}
+	if p := strings.TrimSpace(task.Project); p != "" {
+		var err error
+		taskRoot, err = shellResolveProjectRoot(policy, p)
+		if err != nil {
+			return shellValidatedTarget{}, err
+		}
+	}
+	if agRoot != "" && taskRoot != "" && agRoot != taskRoot {
+		return shellValidatedTarget{}, fmt.Errorf("ultra shell: agent project root %q disagrees with task project root %q", agRoot, taskRoot)
+	}
+
+	projectRoot := taskRoot
+	if projectRoot == "" {
+		projectRoot = agRoot
+	}
+	if projectRoot == "" && stateProject != "" {
+		var err error
+		projectRoot, err = shellResolveProjectRoot(policy, stateProject)
+		if err != nil {
+			return shellValidatedTarget{}, err
+		}
+	}
+
 	canonPath, err := leaseCanonicalPath(rawPath)
 	if err != nil {
 		return shellValidatedTarget{}, fmt.Errorf("ultra shell: invalid workspace path: %w", err)
@@ -703,6 +1083,9 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 	if !fi.IsDir() {
 		return shellValidatedTarget{}, fmt.Errorf("ultra shell: workspace path %q is not a directory", canonPath)
 	}
+	if projectRoot != "" && !leasePathWithin(projectRoot, canonPath) {
+		return shellValidatedTarget{}, fmt.Errorf("ultra shell: workspace path %q resolves to %q outside active project root %q", rawPath, canonPath, projectRoot)
+	}
 
 	// Fail closed before acquiring leases if kernel sandbox isolation is unavailable.
 	if err := shellSandboxProbeFn(); err != nil {
@@ -710,11 +1093,34 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 	}
 
 	return shellValidatedTarget{
-		agentID:  agentID,
-		taskID:   task.ID,
-		readOnly: task.ReadOnly,
-		workDir:  canonPath,
+		agentID:     agentID,
+		taskID:      task.ID,
+		readOnly:    task.ReadOnly,
+		projectRoot: projectRoot,
+		workDir:     canonPath,
 	}, nil
+}
+
+func shellVerifyTargetUnchanged(before, after shellValidatedTarget) error {
+	if before.agentID != after.agentID {
+		return errors.New("ultra shell: agent binding changed while acquiring lease")
+	}
+	if before.taskID != after.taskID {
+		return fmt.Errorf("ultra shell: task binding changed while acquiring lease (%q -> %q)", before.taskID, after.taskID)
+	}
+	if before.readOnly != after.readOnly {
+		return fmt.Errorf("ultra shell: READONLY binding changed while acquiring lease (%v -> %v)", before.readOnly, after.readOnly)
+	}
+	if before.host != after.host {
+		return fmt.Errorf("ultra shell: host binding changed while acquiring lease (%q -> %q)", before.host, after.host)
+	}
+	if before.projectRoot != after.projectRoot {
+		return fmt.Errorf("ultra shell: project binding changed while acquiring lease (%q -> %q)", before.projectRoot, after.projectRoot)
+	}
+	if before.workDir != after.workDir {
+		return fmt.Errorf("ultra shell: canonical workspace path changed while acquiring lease (%q -> %q)", before.workDir, after.workDir)
+	}
+	return nil
 }
 
 func shellExecute(ctx context.Context, store *Store, policy Policy, a Agent, command string) (string, error) {
@@ -747,7 +1153,7 @@ func shellExecute(ctx context.Context, store *Store, policy Policy, a Agent, com
 	}
 
 	// Ensure lease is always released on pre-launch errors. Once launched,
-	// release happens ONLY after the child process group is confirmed dead.
+	// release happens ONLY after completion/termination rules are satisfied.
 	launched := false
 	defer func() {
 		if !launched {
@@ -755,13 +1161,190 @@ func shellExecute(ctx context.Context, store *Store, policy Policy, a Agent, com
 		}
 	}()
 
+	// Post-acquisition revalidation catches TOCTOU changes to task status,
+	// task ID, READONLY mode, agent status, host, project root, or symlinked paths.
+	freshTarget, err := shellValidateContext(store, policy, a, command)
+	if err != nil {
+		return "", err
+	}
+	if err := shellVerifyTargetUnchanged(target, freshTarget); err != nil {
+		return "", err
+	}
+
 	if target.host != "" {
 		launched = true
-		return shellRunRemote(ctx, lease, target, command)
+		return shellRunRemote(ctx, lease, freshTarget, command)
+	}
+
+	if err := bindCheckout(store, freshTarget.agentID); err != nil {
+		return "", err
 	}
 
 	launched = true
-	return shellRunLocal(ctx, lease, target, command)
+	return shellRunLocal(ctx, lease, freshTarget, command)
+}
+
+func shellCollectSkillReadPaths(workDir, projectRoot string) []string {
+	homeRaw, _ := os.UserHomeDir()
+	var homeCanon, eulerCanon string
+	if homeRaw != "" {
+		if cp, err := leaseCanonicalPath(homeRaw); err == nil {
+			homeCanon = cp
+			if ep, err := leaseCanonicalPath(filepath.Join(homeRaw, ".euler")); err == nil {
+				eulerCanon = ep
+			}
+		}
+	}
+
+	isUnsafeRoot := func(canon string) bool {
+		switch canon {
+		case "/", "/etc", "/root", "/home", "/tmp", "/var", "/proc", "/sys":
+			return true
+		}
+		if homeCanon != "" && canon == homeCanon {
+			return true
+		}
+		if eulerCanon != "" && canon == eulerCanon {
+			return true
+		}
+		return false
+	}
+
+	// Build canonical trusted skill root directories (global skills dirs and
+	// ancestor project .euler/skills dirs within projectRoot).
+	var trustedSkillRoots []string
+	addTrustedRoot := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || !filepath.IsAbs(raw) {
+			return
+		}
+		resolved, err := filepath.EvalSymlinks(raw)
+		if err != nil {
+			return
+		}
+		canon := filepath.Clean(resolved)
+		if isUnsafeRoot(canon) {
+			return
+		}
+		fi, err := os.Stat(canon)
+		if err != nil || !fi.IsDir() {
+			return
+		}
+		trustedSkillRoots = append(trustedSkillRoots, canon)
+	}
+
+	if homeRaw != "" {
+		addTrustedRoot(filepath.Join(homeRaw, ".euler", "skills"))
+	}
+	if override := strings.TrimSpace(os.Getenv("EULER_SKILLS_DIR")); override != "" && filepath.IsAbs(override) {
+		addTrustedRoot(override)
+	}
+	if projectRoot != "" {
+		addTrustedRoot(filepath.Join(projectRoot, ".euler", "skills"))
+	}
+
+	isWithinTrustedRoot := func(canon string) bool {
+		for _, root := range trustedSkillRoots {
+			if leasePathWithin(root, canon) {
+				return true
+			}
+		}
+		if projectRoot != "" && leasePathWithin(projectRoot, canon) {
+			return true
+		}
+		return false
+	}
+
+	seen := make(map[string]struct{})
+	var out []string
+
+	addCandidate := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || !filepath.IsAbs(raw) {
+			return
+		}
+		resolved, err := filepath.EvalSymlinks(raw)
+		if err != nil {
+			return
+		}
+		canon := filepath.Clean(resolved)
+		if isUnsafeRoot(canon) {
+			return
+		}
+		// Never follow a symlink out of trusted skill roots / project root into
+		// arbitrary host files (e.g. ~/.euler/auth.json or ~/.bashrc).
+		if !isWithinTrustedRoot(canon) {
+			return
+		}
+		if workDir != "" && leasePathWithin(workDir, canon) {
+			return
+		}
+		if _, dup := seen[canon]; dup {
+			return
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+
+	for _, root := range trustedSkillRoots {
+		addCandidate(root)
+	}
+	for _, sk := range shellDiscoverSkillsFn(workDir) {
+		addCandidate(sk.BaseDir)
+		addCandidate(sk.FilePath)
+	}
+
+	sort.Strings(out)
+	return out
+}
+
+func shellCollectToolchainPaths(bashPath string) []string {
+	homeRaw, _ := os.UserHomeDir()
+	var homeCanon string
+	if homeRaw != "" {
+		if cp, err := leaseCanonicalPath(homeRaw); err == nil {
+			homeCanon = cp
+		}
+	}
+
+	seen := make(map[string]struct{})
+	var out []string
+
+	addDir := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || !filepath.IsAbs(raw) {
+			return
+		}
+		resolved, err := filepath.EvalSymlinks(raw)
+		if err != nil {
+			return
+		}
+		canon := filepath.Clean(resolved)
+		if canon == "/" || leasePathWithin("/usr", canon) || leasePathWithin("/bin", canon) {
+			return
+		}
+		// Never expose user home directories as toolchain paths.
+		if leasePathWithin("/root", canon) || leasePathWithin("/home", canon) {
+			return
+		}
+		if homeCanon != "" && leasePathWithin(homeCanon, canon) {
+			return
+		}
+		if _, dup := seen[canon]; dup {
+			return
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+
+	if goroot := runtime.GOROOT(); goroot != "" {
+		addDir(goroot)
+	}
+	if bashPath != "" {
+		addDir(filepath.Dir(bashPath))
+	}
+	sort.Strings(out)
+	return out
 }
 
 func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidatedTarget, command string) (string, error) {
@@ -769,6 +1352,9 @@ func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidate
 	if err != nil {
 		_ = lease.release()
 		return "", fmt.Errorf("ultra shell: bash not found: %w", err)
+	}
+	if resolvedBash, err := filepath.EvalSymlinks(bashPath); err == nil {
+		bashPath = filepath.Clean(resolvedBash)
 	}
 	exePath, err := os.Executable()
 	if err != nil {
@@ -781,6 +1367,9 @@ func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidate
 	if err != nil {
 		_ = lease.release()
 		return "", fmt.Errorf("ultra shell: create scratch dir: %w", err)
+	}
+	if canonScratch, err := leaseCanonicalPath(scratchDir); err == nil {
+		scratchDir = canonScratch
 	}
 	if target.readOnly {
 		if err := os.Chmod(scratchDir, 0o500); err != nil {
@@ -801,16 +1390,14 @@ func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidate
 	}()
 
 	cfg := sandboxConfig{
-		BashPath:   bashPath,
-		WorkDir:    target.workDir,
-		ScratchDir: scratchDir,
-		Command:    command,
-		Env:        shellBuildLocalEnv(target.workDir, scratchDir, target.readOnly),
-		ReadOnly:   target.readOnly,
-	}
-	if target.readOnly {
-		// In READONLY mode Landlock adds zero writable directory rules.
-		cfg.ScratchDir = ""
+		BashPath:       bashPath,
+		WorkDir:        target.workDir,
+		ScratchDir:     scratchDir,
+		ReadOnlyPaths:  shellCollectSkillReadPaths(target.workDir, target.projectRoot),
+		ToolchainPaths: shellCollectToolchainPaths(bashPath),
+		Command:        command,
+		Env:            shellBuildLocalEnv(target.workDir, scratchDir, target.readOnly),
+		ReadOnly:       target.readOnly,
 	}
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
@@ -878,20 +1465,27 @@ func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidate
 		sandboxErrCh <- strings.TrimSpace(string(data))
 	}()
 
-	return shellWaitAndRelinquish(ctx, cmd, lease, outBuf, sandboxErrCh)
+	return shellWaitAndRelinquishLocal(ctx, cmd, lease, outBuf, sandboxErrCh)
 }
 
+// shellRunRemote executes a command on a single allowlisted remote host via the
+// installed `remote exec` inventory CLI while holding an exclusive host lease.
+// Remote execution provides NO remote filesystem sandbox or remote network
+// isolation guarantees; interrupted or uncertain remote jobs retain their host
+// lease in "recovery" status rather than silently releasing or reassigning it.
 func shellRunRemote(ctx context.Context, lease *leaseHandle, target shellValidatedTarget, command string) (string, error) {
-	cmd, err := shellRemoteCmdFn(target.host, target.workDir, command)
+	remoteTimeout := shellEffectiveTimeout(ctx)
+	cmd, err := shellRemoteCmdFn(target.host, target.workDir, command, remoteTimeout)
 	if err != nil {
 		_ = lease.release()
 		return "", err
 	}
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 
-	outBuf := &shellLimitedBuffer{limit: shellMaxOutputBytes}
-	cmd.Stdout = outBuf
-	cmd.Stderr = outBuf
+	stdoutBuf := &shellLimitedBuffer{limit: shellRemoteMaxJSONBytes}
+	stderrBuf := &shellLimitedBuffer{limit: shellRemoteMaxErrBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
 
 	if err := lease.markLaunching(); err != nil {
 		_ = lease.release()
@@ -903,10 +1497,147 @@ func shellRunRemote(ctx context.Context, lease *leaseHandle, target shellValidat
 		return "", fmt.Errorf("ultra shell: start remote CLI exec for host %q: %w", target.host, err)
 	}
 
-	return shellWaitAndRelinquish(ctx, cmd, lease, outBuf, nil)
+	pid := cmd.Process.Pid
+	if err := lease.markRunning(pid); err != nil {
+		_ = leaseTerminateProcessGroup(pid, shellKillGrace, shellReapGrace)
+		_ = cmd.Wait()
+		_ = lease.markRecovery(fmt.Sprintf("remote host %q job failed to persist running pid %d: %v", target.host, pid, err))
+		return "", err
+	}
+
+	waitTimeout := remoteTimeout + shellRemoteWaitGrace
+	runCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+	defer cancel()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	var (
+		waitErr  error
+		timedOut bool
+		canceled bool
+	)
+
+	select {
+	case waitErr = <-waitCh:
+	case <-runCtx.Done():
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			timedOut = true
+		} else {
+			canceled = true
+		}
+		_ = leaseTerminateProcessGroup(pid, shellKillGrace, shellReapGrace)
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(shellReapGrace):
+			waitErr = runCtx.Err()
+		}
+	}
+
+	pgDead := leaseTerminateProcessGroup(pid, shellKillGrace, shellReapGrace)
+
+	// Interrupted local wait or lingering local CLI process leaves remote state uncertain.
+	if canceled {
+		reason := fmt.Sprintf("remote job on host %q interrupted by cancellation; lease retained in recovery", target.host)
+		_ = lease.markRecovery(reason)
+		return "", fmt.Errorf("ultra shell: %s: %w", reason, ctx.Err())
+	}
+	if timedOut {
+		reason := fmt.Sprintf("remote CLI wait for host %q timed out; remote job state uncertain, lease retained in recovery", target.host)
+		_ = lease.markRecovery(reason)
+		return "", fmt.Errorf("ultra shell: %s: %w", reason, context.DeadlineExceeded)
+	}
+	if !pgDead {
+		reason := fmt.Sprintf("remote CLI process group %d for host %q did not terminate cleanly; lease retained in recovery", pid, target.host)
+		_ = lease.markRecovery(reason)
+		return "", errors.New("ultra shell: " + reason)
+	}
+
+	rawStdout, stdoutTruncated := stdoutBuf.snapshotBytes()
+	rawStderr, _ := stderrBuf.snapshot()
+	if stdoutTruncated {
+		reason := fmt.Sprintf("remote CLI output for host %q exceeded %d-byte JSON limit; remote state uncertain, lease retained in recovery", target.host, shellRemoteMaxJSONBytes)
+		_ = lease.markRecovery(reason)
+		return "", errors.New("ultra shell: " + reason)
+	}
+
+	res, parseErr := shellParseRemoteOutput(target.host, rawStdout)
+	if parseErr != nil {
+		detail := strings.TrimSpace(rawStderr)
+		if detail != "" {
+			if len(detail) > 512 {
+				detail = detail[:512] + "..."
+			}
+			parseErr = fmt.Errorf("%w (stderr: %s)", parseErr, detail)
+		}
+		reason := fmt.Sprintf("remote CLI output for host %q could not be verified (%v); lease retained in recovery", target.host, parseErr)
+		_ = lease.markRecovery(reason)
+		return "", errors.New("ultra shell: " + reason)
+	}
+
+	combined, truncated := shellCombineRemoteStreams(res.Stdout, res.Stderr)
+
+	switch res.Status {
+	case "ok":
+		if waitErr != nil {
+			reason := fmt.Sprintf("remote CLI for host %q exited with error (%v) despite ok result; lease retained in recovery", target.host, waitErr)
+			_ = lease.markRecovery(reason)
+			return "", errors.New("ultra shell: " + reason)
+		}
+		exitCode := 0
+		if res.ExitCode != nil {
+			exitCode = *res.ExitCode
+		}
+		if err := lease.release(); err != nil {
+			return "", fmt.Errorf("ultra shell: release lease: %w", err)
+		}
+		formatted := shellFormatOutput(exitCode, combined, truncated, false)
+		if exitCode != 0 {
+			return formatted, fmt.Errorf("ultra shell: remote command on %q exited with status %d", target.host, exitCode)
+		}
+		return formatted, nil
+
+	case "failed":
+		exitCode := 1
+		if res.ExitCode != nil && *res.ExitCode != 0 {
+			exitCode = *res.ExitCode
+		}
+		if err := lease.release(); err != nil {
+			return "", fmt.Errorf("ultra shell: release lease: %w", err)
+		}
+		formatted := shellFormatOutput(exitCode, combined, truncated, false)
+		return formatted, fmt.Errorf("ultra shell: remote command on %q failed with status %d", target.host, exitCode)
+
+	case "timeout":
+		exitCode := 124
+		if res.ExitCode != nil && *res.ExitCode != 0 {
+			exitCode = *res.ExitCode
+		}
+		reason := fmt.Sprintf("remote command on host %q timed out; remote process may still be running, lease retained in recovery", target.host)
+		_ = lease.markRecovery(reason)
+		formatted := shellFormatOutput(exitCode, combined, truncated, true)
+		return formatted, fmt.Errorf("ultra shell: %s: %w", reason, context.DeadlineExceeded)
+
+	case "error":
+		exitCode := 1
+		if res.ExitCode != nil && *res.ExitCode != 0 {
+			exitCode = *res.ExitCode
+		}
+		reason := fmt.Sprintf("remote execution error on host %q; remote job state uncertain, lease retained in recovery", target.host)
+		_ = lease.markRecovery(reason)
+		formatted := shellFormatOutput(exitCode, combined, truncated, false)
+		return formatted, errors.New("ultra shell: " + reason)
+
+	default:
+		reason := fmt.Sprintf("unexpected remote status %q on host %q; lease retained in recovery", res.Status, target.host)
+		_ = lease.markRecovery(reason)
+		return "", errors.New("ultra shell: " + reason)
+	}
 }
 
-func shellWaitAndRelinquish(
+func shellWaitAndRelinquishLocal(
 	ctx context.Context,
 	cmd *exec.Cmd,
 	lease *leaseHandle,

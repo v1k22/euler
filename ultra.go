@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"euler/internal/auth"
 	"euler/internal/config"
@@ -85,6 +86,9 @@ type ultraCLIOptions struct {
 	createExpertise string
 
 	project string
+
+	reconcileJobID            string
+	reconcileConfirmedStopped bool
 
 	serveDir string
 	serveCwd string
@@ -183,6 +187,8 @@ func runUltraCLIWithDeps(ctx context.Context, args []string, stdin io.Reader, st
 		return runUltraStop(ctx, dir, stdout, stderr, deps)
 	case "restart":
 		return runUltraRestart(ctx, dir, opts, stdout, stderr, deps)
+	case "reconcile":
+		return runUltraReconcile(ctx, dir, opts, stdout, stderr, deps)
 	}
 
 	cwd, err := deps.getwd()
@@ -262,10 +268,19 @@ func parseUltraCLI(args []string, stderr io.Writer) (ultraCLIOptions, error) {
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit machine-readable JSON output")
 	fs.Usage = func() { printUltraUsage(stderr) }
 
-	reordered := reorderFlags(args,
-		map[string]bool{"leader": true, "senior": true, "junior": true, "effort": true, "prompt": true, "p": true},
-		map[string]bool{"readonly": true, "json": true, "h": true, "help": true},
-	)
+	topValueFlags := map[string]bool{"leader": true, "senior": true, "junior": true, "effort": true, "prompt": true, "p": true}
+	topBoolFlags := map[string]bool{"readonly": true, "json": true, "h": true, "help": true}
+
+	parseArgs := args
+	subCmd := ""
+	var subArgs []string
+	if topArgs, sub, rest, found := splitUltraTopLevelSubcommand(args, topValueFlags); found {
+		parseArgs = topArgs
+		subCmd = sub
+		subArgs = rest
+	}
+
+	reordered := reorderFlags(parseArgs, topValueFlags, topBoolFlags)
 	if err := fs.Parse(reordered); err != nil {
 		return ultraCLIOptions{}, err
 	}
@@ -278,6 +293,13 @@ func parseUltraCLI(args []string, stderr io.Writer) (ultraCLIOptions, error) {
 
 	if err := normalizeAndValidateStartupFlags(&opts.startup); err != nil {
 		return ultraCLIOptions{}, err
+	}
+
+	if subCmd != "" {
+		if opts.promptSet {
+			return ultraCLIOptions{}, fmt.Errorf("cannot combine -p/--prompt with subcommand %q", subCmd)
+		}
+		return parseUltraSubcommand(subCmd, subArgs, opts, stderr)
 	}
 
 	pos := fs.Args()
@@ -302,9 +324,33 @@ func parseUltraCLI(args []string, stderr io.Writer) (ultraCLIOptions, error) {
 	return opts, nil
 }
 
+func splitUltraTopLevelSubcommand(args []string, valueFlags map[string]bool) ([]string, string, []string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return nil, "", nil, false
+		}
+		if len(a) > 1 && strings.HasPrefix(a, "-") {
+			trimmed := strings.TrimLeft(a, "-")
+			if strings.ContainsRune(trimmed, '=') {
+				continue
+			}
+			if valueFlags[trimmed] && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if isUltraSubcommand(a) {
+			return args[:i], a, args[i+1:], true
+		}
+		return nil, "", nil, false
+	}
+	return nil, "", nil, false
+}
+
 func isUltraSubcommand(arg string) bool {
 	switch arg {
-	case "help", "status", "stop", "restart", "prompt", "agent", "answer", "pause", "resume", "cancel", "create", "project", "gc", "serve":
+	case "help", "status", "stop", "restart", "prompt", "agent", "answer", "pause", "resume", "cancel", "create", "project", "gc", "reconcile", "serve":
 		return true
 	default:
 		return false
@@ -602,6 +648,44 @@ func parseUltraSubcommand(sub string, args []string, base ultraCLIOptions, stder
 		}
 		return opts, nil
 
+	case "reconcile":
+		if opts.startup.hasAny() {
+			return ultraCLIOptions{}, fmt.Errorf("startup flags (%s) cannot be used with reconcile; run 'euler ultra restart %s' to apply them",
+				strings.Join(opts.startup.flagNames(), ", "), strings.Join(opts.startup.cliArgs(), " "))
+		}
+		if opts.readOnly {
+			return ultraCLIOptions{}, errors.New("--readonly cannot be used with reconcile")
+		}
+		fs := flag.NewFlagSet("euler ultra reconcile", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		fs.BoolVar(&opts.reconcileConfirmedStopped, "confirmed-stopped", false, "Confirm that the quarantined job is confirmed stopped")
+		fs.BoolVar(&opts.jsonOutput, "json", opts.jsonOutput, "Emit machine-readable JSON output")
+		fs.Usage = func() {
+			fmt.Fprintln(stderr, "Usage: euler ultra reconcile <job-id> --confirmed-stopped [--json]")
+			fmt.Fprintln(stderr, "")
+			fmt.Fprintln(stderr, "Operator-only command to release stale quarantined recovery leases by exact job ID.")
+			fmt.Fprintln(stderr, "Refuses release while the local PID/process group is still live and keeps affected")
+			fmt.Fprintln(stderr, "agents in recovery until explicit resume.")
+			fmt.Fprintln(stderr, "")
+			fs.PrintDefaults()
+		}
+		reordered := reorderFlags(args, nil, map[string]bool{"confirmed-stopped": true, "json": true, "h": true, "help": true})
+		if err := fs.Parse(reordered); err != nil {
+			return ultraCLIOptions{}, err
+		}
+		if fs.NArg() != 1 {
+			return ultraCLIOptions{}, errors.New("reconcile requires exactly one <job-id> and --confirmed-stopped")
+		}
+		jobID := fs.Arg(0)
+		if err := validateUltraReconcileJobID(jobID); err != nil {
+			return ultraCLIOptions{}, err
+		}
+		if !opts.reconcileConfirmedStopped {
+			return ultraCLIOptions{}, errors.New("reconcile requires explicit --confirmed-stopped confirmation")
+		}
+		opts.reconcileJobID = jobID
+		return opts, nil
+
 	case "serve":
 		fs := flag.NewFlagSet("euler ultra serve", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -736,6 +820,8 @@ func printUltraUsage(w io.Writer) {
 	fmt.Fprintln(w, "                                      Create a senior (no --parent) or junior agent")
 	fmt.Fprintln(w, "  project <policy-name|path>          Switch active project")
 	fmt.Fprintln(w, "  gc                                  Run session garbage collection / eviction")
+	fmt.Fprintln(w, "  reconcile <job-id> --confirmed-stopped")
+	fmt.Fprintln(w, "                                      Release stale quarantined recovery leases for a stopped job")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Startup flags (override policies.json on daemon startup only):")
 	fmt.Fprintln(w, "  --leader <model>    Leader model (default: "+ultra.DefaultModel+")")
@@ -1149,6 +1235,70 @@ func runUltraRestart(ctx context.Context, dir string, opts ultraCLIOptions, stdo
 	return 0
 }
 
+func validateUltraReconcileJobID(raw string) error {
+	if raw == "" {
+		return errors.New("reconcile requires an exact <job-id>")
+	}
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("reconcile job ID %q must not have leading or trailing whitespace", raw)
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("reconcile job ID %q contains invalid whitespace or control characters", raw)
+		}
+	}
+	return nil
+}
+
+func runUltraReconcile(ctx context.Context, dir string, opts ultraCLIOptions, stdout, stderr io.Writer, deps ultraDeps) int {
+	req, err := buildUltraRequest(opts, "", nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "euler ultra: %v\n", err)
+		return 2
+	}
+
+	call := deps.connect(dir)
+	callCtx, cancel := context.WithTimeout(ctx, deps.callTimeout)
+	defer cancel()
+
+	snap, err := call(callCtx, req)
+	if err != nil {
+		if opts.jsonOutput {
+			msg := err.Error()
+			if errors.Is(err, ultra.ErrOffline) {
+				msg = "ultra daemon is not running"
+			}
+			_ = writeJSON(stdout, ultra.Snapshot{Error: msg})
+			return 1
+		}
+		if errors.Is(err, ultra.ErrOffline) {
+			fmt.Fprintln(stderr, "euler ultra: ultra daemon is not running (run 'euler ultra status' to verify)")
+			return 1
+		}
+		fmt.Fprintf(stderr, "euler ultra: %v\n", err)
+		return 1
+	}
+
+	if opts.jsonOutput {
+		if err := writeJSON(stdout, snap); err != nil {
+			fmt.Fprintf(stderr, "euler ultra: encode json: %v\n", err)
+			return 1
+		}
+		if strings.TrimSpace(snap.Error) != "" {
+			return 1
+		}
+		return 0
+	}
+
+	if strings.TrimSpace(snap.Error) != "" {
+		fmt.Fprintf(stderr, "euler ultra: %s\n", snap.Error)
+		return 1
+	}
+
+	printUltraActionResult(stdout, opts, req, snap)
+	return 0
+}
+
 func buildUltraRequest(opts ultraCLIOptions, cwd string, stdin io.Reader) (ultra.Request, error) {
 	switch opts.cmd {
 	case "prompt", "agent":
@@ -1202,6 +1352,19 @@ func buildUltraRequest(opts ultraCLIOptions, cwd string, stdin io.Reader) (ultra
 
 	case "gc":
 		return ultra.Request{Op: "gc"}, nil
+
+	case "reconcile":
+		if err := validateUltraReconcileJobID(opts.reconcileJobID); err != nil {
+			return ultra.Request{}, err
+		}
+		if !opts.reconcileConfirmedStopped {
+			return ultra.Request{}, errors.New("reconcile requires explicit --confirmed-stopped confirmation")
+		}
+		return ultra.Request{
+			Op:   "reconcile",
+			ID:   opts.reconcileJobID,
+			Text: "confirmed-stopped",
+		}, nil
 
 	default:
 		return ultra.Request{}, fmt.Errorf("unsupported command %q", opts.cmd)
@@ -1381,6 +1544,8 @@ func printUltraActionResult(w io.Writer, opts ultraCLIOptions, req ultra.Request
 		fmt.Fprintf(w, "Active project set to %s.\n", active)
 	case "gc":
 		fmt.Fprintf(w, "GC complete (%d active agents).\n", len(snap.Agents))
+	case "reconcile":
+		fmt.Fprintf(w, "Reconciled job %s (quarantined leases released; affected agents remain in recovery until explicit resume).\n", req.ID)
 	default:
 		fmt.Fprintf(w, "OK (%s).\n", opts.cmd)
 	}
