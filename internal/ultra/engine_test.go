@@ -968,11 +968,13 @@ func TestEngineAcceptanceEndToEndDelegationReadOnlyAndClarification(t *testing.T
 			}
 
 			// Senior auditor flow:
-			// 1) Observe inherited READONLY flag in system prompt and run unrestricted bash inspection.
+			// 1) Observe inherited READONLY flag in incoming turn context and run unrestricted bash inspection.
 			// 2) Ask user a clarification question -> suspends in waiting_user.
 			// 3) After user answers -> complete and hand off to Leader.
-			if strings.Contains(sys, "READONLY") {
-				seniorSawReadOnlyPrompt.Store(true)
+			for _, m := range a.History {
+				if m.Role == "user" && strings.Contains(m.Content, "READONLY") {
+					seniorSawReadOnlyPrompt.Store(true)
+				}
 			}
 			s := seniorStep.Add(1)
 			switch s {

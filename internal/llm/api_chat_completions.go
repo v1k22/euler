@@ -142,6 +142,7 @@ func (c *Client) streamChatCompletions(
 		reasoningBuf strings.Builder
 		contentBuf   strings.Builder
 		finishReason string
+		finalUsage   *Usage
 		toolCallsMap = make(map[int]*ToolCall)
 	)
 
@@ -155,8 +156,9 @@ func (c *Client) streamChatCompletions(
 			return false, nil
 		}
 
-		if chunk.Usage != nil && cb.OnUsage != nil {
-			cb.OnUsage(*chunk.Usage)
+		if chunk.Usage != nil {
+			u := *chunk.Usage
+			finalUsage = &u
 		}
 
 		if len(chunk.Choices) == 0 {
@@ -205,6 +207,10 @@ func (c *Client) streamChatCompletions(
 		return false, nil
 	}); err != nil {
 		return Message{}, "", fmt.Errorf("read stream: %w", err)
+	}
+
+	if finalUsage != nil && cb.OnUsage != nil {
+		cb.OnUsage(*finalUsage)
 	}
 
 	var toolCalls []ToolCall

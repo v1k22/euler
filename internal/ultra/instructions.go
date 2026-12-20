@@ -16,10 +16,47 @@ const (
 	instrMaxTextSnippet  = 280
 )
 
-// system constructs the authoritative per-turn system prompt for an agent,
-// combining role instructions, workspace/policy bindings, current task state,
-// group statuses, senior/peer registries, scoped memory, and discovered skills.
-func (e *Engine) system(a Agent) string {
+// staticSystem constructs the immutable, KV-cache-safe system prompt prefix
+// (messages[0]) for an agent: role mandate, <project_context>, static policy
+// rules, and <available_skills>. Because it excludes mutating fleet state
+// (agent/group statuses, leases, questions, board, memory), messages[0] stays
+// byte-identical across turns so prefix caching hits on Leader and all workers.
+func (e *Engine) staticSystem(a Agent) string {
+	if e != nil && e.store != nil {
+		_ = e.store.View(func(s *State) error {
+			if fresh, ok := s.Agents[a.ID]; ok && fresh != nil {
+				a = *fresh
+			}
+			return nil
+		})
+	}
+	var pol Policy
+	if e != nil {
+		pol = e.policy
+	}
+	return instrStaticSystem(a, pol)
+}
+
+func instrStaticSystem(a Agent, pol Policy) string {
+	var b strings.Builder
+	b.WriteString(instrRolePrompt(a))
+	if projCtxSection := instrProjectContextSection(a); projCtxSection != "" {
+		b.WriteString(projCtxSection)
+	}
+	if policySection := instrStaticPolicySection(pol); policySection != "" {
+		b.WriteString("\n\n")
+		b.WriteString(policySection)
+	}
+	if skillSection := instrSkillsSection(a); skillSection != "" {
+		b.WriteString("\n\n")
+		b.WriteString(skillSection)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// dynamicContext constructs the per-turn mutable fleet & task snapshot injected
+// at the tail of incoming turn messages (never mutating messages[0]).
+func (e *Engine) dynamicContext(a Agent) string {
 	var st *State
 	if e != nil && e.store != nil {
 		_ = e.store.View(func(s *State) error {
@@ -30,46 +67,50 @@ func (e *Engine) system(a Agent) string {
 			return nil
 		})
 	}
-
 	var pol Policy
 	if e != nil {
 		pol = e.policy
 	}
+	return instrDynamicContext(a, st, pol)
+}
 
-	var b strings.Builder
-	b.WriteString(instrRolePrompt(a))
-	if projCtxSection := instrProjectContextSection(a); projCtxSection != "" {
-		b.WriteString(projCtxSection)
+func instrDynamicContext(a Agent, st *State, pol Policy) string {
+	var parts []string
+	if bind := instrRuntimeBindings(a, st); bind != "" {
+		parts = append(parts, bind)
 	}
-	b.WriteString("\n\n")
-	b.WriteString(instrAuthoritativeBindings(a, st, pol))
-
 	if taskSection := instrCurrentTask(a, st); taskSection != "" {
-		b.WriteString("\n\n")
-		b.WriteString(taskSection)
+		parts = append(parts, taskSection)
 	}
 	if qSection := instrQuestionsSection(a, st); qSection != "" {
-		b.WriteString("\n\n")
-		b.WriteString(qSection)
+		parts = append(parts, qSection)
 	}
 	if groupSection := instrGroupStatuses(st); groupSection != "" {
-		b.WriteString("\n\n")
-		b.WriteString(groupSection)
+		parts = append(parts, groupSection)
 	}
 	if regSection := instrAgentRegistry(a, st); regSection != "" {
-		b.WriteString("\n\n")
-		b.WriteString(regSection)
+		parts = append(parts, regSection)
 	}
 	if memSection := instrMemorySection(a, st, pol); memSection != "" {
-		b.WriteString("\n\n")
-		b.WriteString(memSection)
+		parts = append(parts, memSection)
 	}
-	if skillSection := instrSkillsSection(a); skillSection != "" {
-		b.WriteString("\n\n")
-		b.WriteString(skillSection)
-	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
 
-	return strings.TrimSpace(b.String())
+// system constructs the combined view (static system prefix + live dynamic
+// state) for inspection and tests. Runtime LLM turns keep staticSystem in
+// messages[0] and deliver dynamicContext in the turn's user message so KV
+// prefix caching remains warm across turns.
+func (e *Engine) system(a Agent) string {
+	staticPart := e.staticSystem(a)
+	dynamicPart := e.dynamicContext(a)
+	if dynamicPart == "" {
+		return staticPart
+	}
+	if staticPart == "" {
+		return dynamicPart
+	}
+	return strings.TrimSpace(staticPart + "\n\n" + dynamicPart)
 }
 
 func instrRolePrompt(a Agent) string {
@@ -132,7 +173,39 @@ Core Mandate:
 	}
 }
 
-func instrAuthoritativeBindings(a Agent, st *State, pol Policy) string {
+func instrStaticPolicySection(pol Policy) string {
+	var b strings.Builder
+	b.WriteString("## Workspace Policy & Registered Targets\n")
+	if len(pol.Projects) > 0 {
+		keys := make([]string, 0, len(pol.Projects))
+		for k := range pol.Projects {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, pol.Projects[k]))
+		}
+		fmt.Fprintf(&b, "- Registered Policy Projects: %s\n", strings.Join(parts, ", "))
+	} else {
+		b.WriteString("- Registered Policy Projects: none (only current active project allowed)\n")
+	}
+
+	if len(pol.Hosts) > 0 {
+		hosts := append([]string(nil), pol.Hosts...)
+		sort.Strings(hosts)
+		fmt.Fprintf(&b, "- Allowed Remote Hosts: %s\n", strings.Join(hosts, ", "))
+	} else {
+		b.WriteString("- Policy Remote Hosts: none configured (Seniors/Juniors can still run remote CLIs like `remote exec` or `ssh` directly via bash)\n")
+	}
+	if pol.MaxSessions > 0 {
+		fmt.Fprintf(&b, "- Max Sessions Policy: %d\n", pol.MaxSessions)
+	}
+	b.WriteString("- Workspace Policy: Cross-project assignment is allowed ONLY to registered policy projects or the original target project. Unrestricted filesystem paths outside the authorized checkout are forbidden.")
+	return b.String()
+}
+
+func instrRuntimeBindings(a Agent, st *State) string {
 	var b strings.Builder
 	b.WriteString("## Authoritative Bindings & Constraints\n")
 
@@ -181,37 +254,10 @@ func instrAuthoritativeBindings(a Agent, st *State, pol Policy) string {
 		}
 	}
 	if readOnly {
-		b.WriteString("- Access Mode: READONLY (strictly enforced by runtime; mutating shell commands are blocked and all delegations inherit READONLY)\n")
+		b.WriteString("- Access Mode: READONLY (do not mutate files or remote state; all delegations inherit READONLY)")
 	} else {
-		b.WriteString("- Access Mode: read-write (subject to task lease and workspace policy)\n")
+		b.WriteString("- Access Mode: read-write (subject to task lease and workspace policy)")
 	}
-
-	if len(pol.Projects) > 0 {
-		keys := make([]string, 0, len(pol.Projects))
-		for k := range pol.Projects {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, fmt.Sprintf("%s=%s", k, pol.Projects[k]))
-		}
-		fmt.Fprintf(&b, "- Registered Policy Projects: %s\n", strings.Join(parts, ", "))
-	} else {
-		b.WriteString("- Registered Policy Projects: none (only current active project allowed)\n")
-	}
-
-	if len(pol.Hosts) > 0 {
-		hosts := append([]string(nil), pol.Hosts...)
-		sort.Strings(hosts)
-		fmt.Fprintf(&b, "- Allowed Remote Hosts: %s\n", strings.Join(hosts, ", "))
-	} else {
-		b.WriteString("- Policy Remote Hosts: none configured (Seniors/Juniors can still run remote CLIs like `remote exec` or `ssh` directly via bash)\n")
-	}
-	if pol.MaxSessions > 0 {
-		fmt.Fprintf(&b, "- Max Sessions Policy: %d\n", pol.MaxSessions)
-	}
-	b.WriteString("- Workspace Policy: Cross-project assignment is allowed ONLY to registered policy projects or the original target project. Unrestricted filesystem paths outside the authorized checkout are forbidden.")
 
 	return b.String()
 }

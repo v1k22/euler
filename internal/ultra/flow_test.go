@@ -782,8 +782,19 @@ func (p *flowScriptedPlanner) verifyRoleContract(a Agent, sys string, tools []ll
 	if strings.TrimSpace(sys) == "" {
 		return fmt.Errorf("empty system prompt for %s (%s)", a.Name, a.Role)
 	}
-	if p.expectedDir != "" && !strings.Contains(sys, p.expectedDir) {
-		return fmt.Errorf("system prompt for %s (%s) missing bound path %q", a.Name, a.Role, p.expectedDir)
+	if p.expectedDir != "" {
+		foundPath := strings.Contains(sys, p.expectedDir)
+		if !foundPath {
+			for _, m := range a.History {
+				if (m.Role == "user" || m.Role == "tool") && strings.Contains(m.Content, p.expectedDir) {
+					foundPath = true
+					break
+				}
+			}
+		}
+		if !foundPath {
+			return fmt.Errorf("agent prompt/context for %s (%s) missing bound path %q", a.Name, a.Role, p.expectedDir)
+		}
 	}
 	toolNames := make(map[string]bool, len(tools))
 	for _, tl := range tools {
@@ -826,6 +837,9 @@ func (p *flowScriptedPlanner) chatLeader(a Agent) (llm.Message, error) {
 	}
 
 	text := last.Content
+	if idx := strings.Index(text, "\n\n<ultra_state>\n"); idx >= 0 {
+		text = text[:idx]
+	}
 	switch {
 	case strings.Contains(text, "AUTH_FEATURE_INIT"):
 		return llm.Message{

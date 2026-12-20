@@ -215,12 +215,16 @@ func (e *Engine) workerRunTurn(runCtx context.Context, id string, slot *workerSl
 			return
 		}
 
-		// Build fresh system prompt and tool definitions outside any DB lock.
+		// Build KV-cache-safe static system prompt (`messages[0]`) and attach the
+		// live dynamic fleet snapshot ephemerally to the last message of a shallow
+		// copy of History so persisted History stays clean and messages[0] + prior
+		// turns stay byte-identical across turns for prefix caching.
 		sys := e.workerSystem(a)
 		toolDefs := e.workerTools(a)
+		chatAgent := e.workerAttachEphemeralState(a)
 
 		liveGen := e.live.begin(id)
-		reply, chatErr := e.planner.Chat(chatCtx, a, sys, toolDefs, func(delta string) {
+		reply, chatErr := e.planner.Chat(chatCtx, chatAgent, sys, toolDefs, func(delta string) {
 			if delta == "" {
 				return
 			}
@@ -781,7 +785,26 @@ func (e *Engine) workerSystem(a Agent) string {
 	if e.workerSystemFn != nil {
 		return e.workerSystemFn(a)
 	}
-	return e.system(a)
+	return e.staticSystem(a)
+}
+
+// workerAttachEphemeralState returns a shallow copy of a whose last message
+// carries the current <ultra_state> snapshot ephemerally for one LLM call,
+// leaving a.History in storage untouched and keeping messages[0] + prior turns
+// byte-identical for KV prefix caching across all wire protocols.
+func (e *Engine) workerAttachEphemeralState(a Agent) Agent {
+	if e.workerSystemFn != nil || len(a.History) == 0 {
+		return a
+	}
+	dyn := e.dynamicContext(a)
+	if dyn == "" {
+		return a
+	}
+	cp := a
+	cp.History = append([]llm.Message(nil), a.History...)
+	last := &cp.History[len(cp.History)-1]
+	last.Content = strings.TrimRight(last.Content, "\n") + "\n\n<ultra_state>\n" + dyn + "\n</ultra_state>"
+	return cp
 }
 
 func (e *Engine) workerTools(a Agent) []llm.Tool {

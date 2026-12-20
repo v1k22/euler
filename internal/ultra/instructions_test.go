@@ -410,3 +410,76 @@ func TestSystemPromptProjectContextLocalAndRemote(t *testing.T) {
 		t.Fatalf("expected remote Senior system prompt to omit local <project_context>:\n%s", remoteSys)
 	}
 }
+
+func TestStaticSystemImmutableAcrossFleetMutationsAndDynamicContextUpdates(t *testing.T) {
+	h := newCollabTestHarness(t, Policy{Projects: map[string]string{"api": "/srv/api"}}, func(st *State) {
+		st.Project = "/srv/api"
+		st.Agents[Leader] = &Agent{
+			ID:      Leader,
+			Name:    "Leader",
+			Role:    Leader,
+			Status:  "idle",
+			Project: "/srv/api",
+			Path:    "/srv/api",
+		}
+	})
+
+	beforeStatic := h.engine.staticSystem(Agent{ID: Leader, Role: Leader})
+	beforeDynamic := h.engine.dynamicContext(Agent{ID: Leader, Role: Leader})
+
+	// Mutate live fleet state heavily: spawn Senior, create task, open question, add memory, acquire lease.
+	if err := h.store.Update(func(st *State) error {
+		st.Agents[Leader].Status = "running"
+		st.Agents["s1"] = &Agent{
+			ID:      "s1",
+			Name:    "Nova",
+			Role:    "senior",
+			Parent:  Leader,
+			TaskID:  "t1",
+			Status:  "completed",
+			Project: "/srv/api",
+			Path:    "/srv/api",
+			Summary: "Finished copilot audit.",
+		}
+		st.Tasks["t1"] = &Task{
+			ID:      "t1",
+			Title:   "Audit copilot auth",
+			Owner:   "s1",
+			Project: "/srv/api",
+			Status:  "completed",
+			Members: []string{"s1"},
+		}
+		st.Questions["q1"] = &Question{
+			ID:      "q1",
+			AgentID: "s1",
+			TaskID:  "t1",
+			Text:    "Ship patch?",
+		}
+		st.Knowledge = append(st.Knowledge, Memory{
+			ID:      "m1",
+			Kind:    "fact",
+			Project: "/srv/api",
+			AgentID: "s1",
+			Text:    "Copilot uses device code flow.",
+		})
+		st.Leases["path:/srv/api"] = &Lease{Owner: "s1", Path: "/srv/api", Status: "running"}
+		return nil
+	}); err != nil {
+		t.Fatalf("mutate fleet state: %v", err)
+	}
+
+	afterStatic := h.engine.staticSystem(Agent{ID: Leader, Role: Leader})
+	afterDynamic := h.engine.dynamicContext(Agent{ID: Leader, Role: Leader})
+
+	if beforeStatic != afterStatic {
+		t.Fatalf("staticSystem mutated across fleet changes (breaks KV prefix cache)!\nBEFORE:\n%s\nAFTER:\n%s", beforeStatic, afterStatic)
+	}
+	if beforeDynamic == afterDynamic {
+		t.Fatalf("expected dynamicContext to reflect fleet updates")
+	}
+	for _, want := range []string{"Nova", "Audit copilot auth", "Ship patch?", "Copilot uses device code flow."} {
+		if !strings.Contains(afterDynamic, want) {
+			t.Fatalf("expected dynamicContext to contain %q:\n%s", want, afterDynamic)
+		}
+	}
+}

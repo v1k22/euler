@@ -226,6 +226,7 @@ func (c *Client) streamGoogleGemini(
 		contentBuf     strings.Builder
 		lastThoughtSig string
 		finishReason   string
+		finalUsage     *Usage
 		toolCalls      []ToolCall
 	)
 
@@ -268,14 +269,14 @@ func (c *Client) streamGoogleGemini(
 			return true, fmt.Errorf("%s gemini error: %s", prov.ID, chunk.Error.Message)
 		}
 
-		if chunk.UsageMetadata != nil && cb.OnUsage != nil {
+		if chunk.UsageMetadata != nil {
 			u := chunk.UsageMetadata
-			cb.OnUsage(Usage{
+			finalUsage = &Usage{
 				PromptTokens:         u.PromptTokenCount,
 				CompletionTokens:     u.CandidatesTokenCount,
 				TotalTokens:          u.TotalTokenCount,
 				PromptCacheHitTokens: u.CachedContentTokenCount,
-			})
+			}
 		}
 
 		if len(chunk.Candidates) == 0 {
@@ -342,6 +343,10 @@ func (c *Client) streamGoogleGemini(
 		return false, nil
 	}); err != nil {
 		return Message{}, "", fmt.Errorf("read gemini stream: %w", err)
+	}
+
+	if finalUsage != nil && cb.OnUsage != nil {
+		cb.OnUsage(*finalUsage)
 	}
 
 	if len(toolCalls) > 0 {

@@ -764,3 +764,36 @@ func TestOpenAIResponsesHandlesMultiMegabyteSSELine(t *testing.T) {
 		t.Fatalf("unexpected result: msg=%+v finish=%q usage=%+v", msg, finish, gotUsage)
 	}
 }
+
+func TestChatCompletionsOnUsageEmitsOnceForMultiChunkUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":5,\"total_tokens\":1005}}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":10,\"total_tokens\":1010}}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":12,\"total_tokens\":1012,\"prompt_tokens_details\":{\"cached_tokens\":900}}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", "deepseek-flash", "high")
+	calls := 0
+	var got Usage
+	msg, _, err := client.StreamChat(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, StreamCallbacks{
+		OnUsage: func(u Usage) {
+			calls++
+			got = u
+		},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	if msg.Content != "hi there" {
+		t.Fatalf("unexpected content: %q", msg.Content)
+	}
+	if calls != 1 {
+		t.Fatalf("expected OnUsage called once per stream, got %d", calls)
+	}
+	if got.TotalTokens != 1012 || got.EffectiveCacheHitTokens() != 900 {
+		t.Fatalf("expected final chunk usage, got %+v", got)
+	}
+}
