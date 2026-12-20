@@ -206,7 +206,7 @@ func instrAuthoritativeBindings(a Agent, st *State, pol Policy) string {
 		sort.Strings(hosts)
 		fmt.Fprintf(&b, "- Allowed Remote Hosts: %s\n", strings.Join(hosts, ", "))
 	} else {
-		b.WriteString("- Allowed Remote Hosts: none (local execution only)\n")
+		b.WriteString("- Policy Remote Hosts: none configured (Seniors/Juniors can still run remote CLIs like `remote exec` or `ssh` directly via bash)\n")
 	}
 	if pol.MaxSessions > 0 {
 		fmt.Fprintf(&b, "- Max Sessions Policy: %d\n", pol.MaxSessions)

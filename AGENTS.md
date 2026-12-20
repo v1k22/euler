@@ -59,7 +59,7 @@ echo "list go files" | ./euler -p -
 | `--session <id>` | `-s` | Resume an existing saved session by exact ID or unambiguous prefix (works in both headless and TUI modes). |
 | `--list-models [filter]` | — | Print the model catalog table (`provider`, `model`, `context`, `max-out`, `thinking`, `images`) matching `pi --list-models`. |
 | `update --models` | — | Refresh `~/.euler/models.json` from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT, and `~/.euler/providers.json`). |
-| `ultra [subcommand]` | — | Launch or control **Euler Ultra** (`euler ultra`, `euler ultra -p "..."`, `euler ultra status --json`, `euler ultra reconcile <job> --confirmed-stopped`, `euler ultra --help`). |
+| `ultra [subcommand]` | — | Launch or control **Euler Ultra** (`euler ultra`, `euler ultra -p "..."`, `euler ultra status --json`, `euler ultra --reset`, `euler ultra stop`, `euler ultra reconcile <job> --confirmed-stopped`, `euler ultra --help`). |
 
 ### Environment Variables
 
@@ -196,7 +196,7 @@ echo "list go files" | ./euler -p -
         ├── instructions.go    # Role system-prompt builder reusing `internal/projectctx` (`<project_context>`) & `internal/skills` (`<available_skills>`)
         ├── tools.go           # Role-scoped tool definitions (Leader has no shell; Seniors/Juniors get confined shell & board/delegation tools)
         ├── collaboration.go   # Delegation, peer messaging, board publish, memory search, skill & project-context discovery
-        ├── shell.go           # Linux Landlock/confinement & SSH remote command runner (grants read access to active skills)
+        ├── shell.go           # Direct `bash -c` executor (unrestricted, matching Classic Euler) & remote CLI runner with process-group leases & bounded output
         ├── binding.go         # Authoritative checkout/branch/inode pinning & stale-branch reset on delegation reassignment
         ├── phase.go           # Hybrid per-repo edit reservations preventing concurrent overlapping edits
         ├── validation.go      # Versioned `build`/`pass`/`fail` claim verification on board publish & Senior finish
@@ -360,13 +360,13 @@ Euler Ultra (`euler ultra`) is Euler's opt-in multi-agent runtime developed dire
 ### Architecture & Invariants
 - **Daemon & Storage:** `euler ultra` starts or reconnects to a private Unix-socket daemon storing transactional `bbolt` state in `~/.euler/ultra` (override: `EULER_ULTRA_DIR`). Never commit local policy, runtime databases, user transcripts, test credentials, or model output.
 - **3-Level Hierarchy + Peer Graph:** Leader (orchestration only — **never** granted a shell) → Seniors (repo/workstream owners) → Juniors (scoped sub-tasks), coordinated via threads, pending decision questions, groups, and a shared board.
-- **Safety & Execution Guarantees:** Linux command confinement (`shell.go`), authoritative checkout/branch/inode pinning (`binding.go`), hybrid per-repo edit reservations (`phase.go`), versioned `build`/`pass`/`fail` validation on board publish & Senior finish (`validation.go`), evidence capture + history lookup (`knowledge.go`), distributed leases (`lease.go`), and operator reconciliation (`euler ultra reconcile <job> --confirmed-stopped`).
+- **Safety & Execution Guarantees:** Direct unrestricted `bash -c` execution for Seniors/Juniors (matching Classic Euler — real `HOME`, network/SSH, `/tmp`, and skills work out of the box), per-path/per-host leases + process-group cleanup (`shell.go`, `lease.go`), authoritative checkout/branch/inode pinning (`binding.go`), hybrid per-repo edit reservations (`phase.go`), versioned `build`/`pass`/`fail` validation on board publish & Senior finish (`validation.go`), evidence capture + history lookup (`knowledge.go`), and operator reconciliation (`euler ultra reconcile <job> --confirmed-stopped`).
 - **Multi-Provider Model Policy:** Reuses Classic Euler's full provider stack (`internal/llm`, `~/.euler/auth.json`, `~/.euler/chatgpt/`, `~/.euler/models.json`, `~/.euler/providers.json`) with per-role overrides (`--leader`, `--senior`, `--junior`, `--effort`, and `~/.euler/ultra/policies.json`) plus per-agent and total USD cost & KV cache tracking.
 - **Headless Controls:** Use `euler ultra --help` for non-interactive controls (`euler ultra -p "..."` enqueues work to the daemon and `euler ultra status --json` prints a state snapshot, distinct from classic `euler -p`).
 
 ### Shared Euler Features & TUI Parity
 Because Ultra lives in the same repository and shares Euler's `internal/*` packages and `~/.euler/` state, it reuses Classic Euler's core features directly:
-- **Skills (`internal/skills`):** Automatically loads skills from `.euler/skills` and `~/.euler/skills` (respecting `EULER_SKILLS_DIR` and `/settings import-skills` in `~/.euler/settings.json`), grants Landlock read access to discovered skill paths, shows the loaded skill count in the Ultra startup banner, and supports `/skills` (alias `/skill`) and `/skills <name> [task]` in the Ultra TUI.
+- **Skills (`internal/skills`):** Automatically loads skills from `.euler/skills` and `~/.euler/skills` (respecting `EULER_SKILLS_DIR` and `/settings import-skills` in `~/.euler/settings.json`), shows the loaded skill count in the Ultra startup banner, and supports `/skills` (alias `/skill`) and `/skills <name> [task]` in the Ultra TUI.
 - **Project Context (`internal/projectctx`):** Discovers `EULER.md` / `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` from `~/.euler/` and project ancestors and injects `<project_context>` right after the agent's role prompt (for local agents), displaying the active context file in the Ultra startup banner.
 - **TUI Chrome & Commands (`internal/ultra/tui*.go`):** Implements `termui.Program` with active `~/.euler/themes/*.json` theme loading + `/theme`, right-aligned `$cost · provider/model:effort` footer (no static slash clutter), `/views [minimalistic|default|expanded]`, `/model`, `/effort`, `/context`, `/skills`, `/agent-view` (interactive tree navigation under the prompt bar: arrows navigate, `Enter` attaches, `Esc` dismisses, select Leader to return), and `/questions` / `/answer` (answer pending decisions without changing focus).
 - **Testing:** Test with isolated `EULER_ULTRA_DIR`, `EULER_SETTINGS_FILE`, `EULER_SKILLS_DIR`, and mock remote execution.

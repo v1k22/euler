@@ -75,6 +75,7 @@ type ultraCLIOptions struct {
 	promptSet  bool
 	readOnly   bool
 	jsonOutput bool
+	reset      bool
 
 	agentID    string
 	questionID string
@@ -185,10 +186,23 @@ func runUltraCLIWithDeps(ctx context.Context, args []string, stdin io.Reader, st
 		return runUltraStatus(ctx, dir, opts, stdout, stderr, deps)
 	case "stop":
 		return runUltraStop(ctx, dir, stdout, stderr, deps)
+	case "reset":
+		return runUltraReset(ctx, dir, stdout, stderr, deps)
 	case "restart":
 		return runUltraRestart(ctx, dir, opts, stdout, stderr, deps)
 	case "reconcile":
 		return runUltraReconcile(ctx, dir, opts, stdout, stderr, deps)
+	}
+
+	if opts.reset {
+		if err := resetUltraState(ctx, dir, deps); err != nil {
+			fmt.Fprintf(stderr, "euler ultra: %v\n", err)
+			return 1
+		}
+		if opts.cmd == "" && !opts.promptSet && !opts.startup.hasAny() {
+			fmt.Fprintf(stdout, "Ultra state reset to an empty slate (%s).\n", dir)
+			return 0
+		}
 	}
 
 	cwd, err := deps.getwd()
@@ -266,10 +280,11 @@ func parseUltraCLI(args []string, stderr io.Writer) (ultraCLIOptions, error) {
 	fs.StringVar(&opts.prompt, "p", "", "Alias for --prompt")
 	fs.BoolVar(&opts.readOnly, "readonly", false, "Mark enqueued prompt task as read-only")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit machine-readable JSON output")
+	fs.BoolVar(&opts.reset, "reset", false, "Stop daemon and reset Ultra state to an empty slate (preserves policies.json and classic Euler sessions)")
 	fs.Usage = func() { printUltraUsage(stderr) }
 
 	topValueFlags := map[string]bool{"leader": true, "senior": true, "junior": true, "effort": true, "prompt": true, "p": true}
-	topBoolFlags := map[string]bool{"readonly": true, "json": true, "h": true, "help": true}
+	topBoolFlags := map[string]bool{"readonly": true, "json": true, "reset": true, "h": true, "help": true}
 
 	parseArgs := args
 	subCmd := ""
@@ -350,7 +365,7 @@ func splitUltraTopLevelSubcommand(args []string, valueFlags map[string]bool) ([]
 
 func isUltraSubcommand(arg string) bool {
 	switch arg {
-	case "help", "status", "stop", "restart", "prompt", "agent", "answer", "pause", "resume", "cancel", "create", "project", "gc", "reconcile", "serve":
+	case "help", "status", "stop", "reset", "restart", "prompt", "agent", "answer", "pause", "resume", "cancel", "create", "project", "gc", "reconcile", "serve":
 		return true
 	default:
 		return false
@@ -407,6 +422,28 @@ func parseUltraSubcommand(sub string, args []string, base ultraCLIOptions, stder
 		if fs.NArg() > 0 {
 			return ultraCLIOptions{}, fmt.Errorf("stop takes no positional arguments")
 		}
+		return opts, nil
+
+	case "reset":
+		if opts.startup.hasAny() {
+			return ultraCLIOptions{}, fmt.Errorf("startup flags (%s) cannot be used with reset; run 'euler ultra --reset %s' to reset and start fresh",
+				strings.Join(opts.startup.flagNames(), ", "), strings.Join(opts.startup.cliArgs(), " "))
+		}
+		fs := flag.NewFlagSet("euler ultra reset", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		fs.Usage = func() {
+			fmt.Fprintln(stderr, "Usage: euler ultra reset  (or: euler ultra --reset)")
+			fmt.Fprintln(stderr, "")
+			fmt.Fprintln(stderr, "Stops the Ultra daemon and wipes Ultra state (ultra.db, socket, lock, log) to an empty slate.")
+			fmt.Fprintln(stderr, "Preserves policies.json and never touches Classic Euler sessions.")
+		}
+		if err := fs.Parse(args); err != nil {
+			return ultraCLIOptions{}, err
+		}
+		if fs.NArg() > 0 {
+			return ultraCLIOptions{}, fmt.Errorf("reset takes no positional arguments")
+		}
+		opts.reset = true
 		return opts, nil
 
 	case "restart":
@@ -809,6 +846,7 @@ func printUltraUsage(w io.Writer) {
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  status [--json]                     Show daemon status, agents, tasks, questions, and leases")
 	fmt.Fprintln(w, "  stop                                Stop the local Ultra daemon gracefully")
+	fmt.Fprintln(w, "  reset / --reset                     Stop daemon and wipe Ultra state to an empty slate (keeps policies.json & classic sessions)")
 	fmt.Fprintln(w, "  restart [startup flags] [--json]    Restart daemon and apply startup model/effort overrides")
 	fmt.Fprintln(w, "  prompt [--agent <id>] <text...>     Enqueue prompt for leader (or --agent)")
 	fmt.Fprintln(w, "  agent [--readonly] <id> <text...>   Send direct prompt to a specific agent")
@@ -1197,6 +1235,29 @@ func runUltraStop(ctx context.Context, dir string, stdout, stderr io.Writer, dep
 		return 0
 	}
 	fmt.Fprintln(stdout, "Ultra daemon stopped.")
+	return 0
+}
+
+func resetUltraState(ctx context.Context, dir string, deps ultraDeps) error {
+	call := deps.connect(dir)
+	if _, err := stopUltraDaemon(ctx, call, deps); err != nil {
+		return fmt.Errorf("stop daemon before reset: %w", err)
+	}
+	for _, name := range []string{"ultra.db", "daemon.sock", "daemon.lock", "daemon.log"} {
+		target := filepath.Join(dir, name)
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", target, err)
+		}
+	}
+	return nil
+}
+
+func runUltraReset(ctx context.Context, dir string, stdout, stderr io.Writer, deps ultraDeps) int {
+	if err := resetUltraState(ctx, dir, deps); err != nil {
+		fmt.Fprintf(stderr, "euler ultra: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Ultra state reset to an empty slate (%s).\n", dir)
 	return 0
 }
 

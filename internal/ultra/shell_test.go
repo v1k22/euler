@@ -76,7 +76,6 @@ func TestShellValidationAndRoleEnforcement(t *testing.T) {
 		{"root workspace denied", "sen-root", "echo hi", "filesystem root"},
 		{"unallowlisted host", "sen-badhost", "echo hi", "allowlist"},
 		{"flag injection host", "sen-flaghost", "echo hi", "unsafe host"},
-		{"remote readonly denied", "sen-remote-ro", "ls", "READONLY"},
 		{"empty command", "sen-notask", "   ", "command is required"},
 		{"nul command", "sen-notask", "echo a\x00b", "NUL"},
 	}
@@ -94,15 +93,19 @@ func TestShellValidationAndRoleEnforcement(t *testing.T) {
 	}
 }
 
-func TestShellLocalWorkspaceConfinementAndScratch(t *testing.T) {
+func TestShellDirectUnrestrictedLocalBash(t *testing.T) {
 	outer := t.TempDir()
 	ws := filepath.Join(outer, "workspace")
-	sibling := filepath.Join(outer, "sibling")
-	for _, d := range []string{ws, sibling} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatalf("mkdir: %v", err)
-		}
+	outsideFile := filepath.Join(outer, "outside-note.txt")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
 	}
+	if err := os.WriteFile(outsideFile, []byte("outside-readable-ok\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("EULER_ULTRA_TEST_ENV_MARKER", "inherited-ok")
 
 	e, store := testNewShellEngine(t, Policy{})
 	testSeedAgentAndTask(t, store,
@@ -110,206 +113,49 @@ func TestShellLocalWorkspaceConfinementAndScratch(t *testing.T) {
 		&Task{ID: "t1", Title: "work", Status: "running", ReadOnly: false},
 	)
 
-	// Allowed: cwd is workspace, can write inside workspace, private $TMPDIR, and /dev/null.
-	out, err := e.shell(context.Background(), Agent{ID: "sen-1"}, `
-set -e
+	// Direct bash runs in Agent.Path, inherits real HOME/env, can read outside paths,
+	// and can open local sockets (no Landlock/seccomp network or filesystem block).
+	out, err := e.shell(context.Background(), Agent{ID: "sen-1"}, fmt.Sprintf(`
+set -eu
 pwd
+echo "HOME=$HOME"
+echo "MARKER=$EULER_ULTRA_TEST_ENV_MARKER"
 echo "inside-ok" > allowed.txt
-echo "scratch-ok" > "$TMPDIR/scratch.txt"
-cat "$TMPDIR/scratch.txt"
-echo "discard" 2>/dev/null >/dev/null
-`)
+cat %s
+`, shellPOSIXQuote(outsideFile)))
 	if err != nil {
-		t.Fatalf("expected allowed workspace command to succeed: %v\noutput:\n%s", err, out)
+		t.Fatalf("expected direct bash command to succeed: %v\noutput:\n%s", err, out)
 	}
-	if !strings.Contains(out, "scratch-ok") {
-		t.Fatalf("expected scratch-ok in output, got:\n%s", out)
+	for _, want := range []string{ws, "HOME=" + fakeHome, "MARKER=inherited-ok", "outside-readable-ok"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in output, got:\n%s", want, out)
+		}
 	}
 	data, err := os.ReadFile(filepath.Join(ws, "allowed.txt"))
 	if err != nil || strings.TrimSpace(string(data)) != "inside-ok" {
 		t.Fatalf("expected allowed.txt inside workspace, got err=%v data=%q", err, string(data))
 	}
 
-	// Blocked: writing to parent directory outside Agent.Path.
-	parentEscape := filepath.Join(outer, "escaped-parent.txt")
-	_, err = e.shell(context.Background(), Agent{ID: "sen-1"}, "echo pwn > "+shellPOSIXQuote(parentEscape))
-	if err == nil {
-		t.Fatal("expected parent directory write escape to fail")
-	}
-	if _, statErr := os.Stat(parentEscape); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("parent escape file must not exist, stat err=%v", statErr)
-	}
-
-	// Blocked: writing to sibling directory outside Agent.Path.
-	sibEscape := filepath.Join(sibling, "escaped-sib.txt")
-	_, err = e.shell(context.Background(), Agent{ID: "sen-1"}, "echo pwn > "+shellPOSIXQuote(sibEscape))
-	if err == nil {
-		t.Fatal("expected sibling directory write escape to fail")
-	}
-	if _, statErr := os.Stat(sibEscape); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("sibling escape file must not exist, stat err=%v", statErr)
-	}
-
-	// Blocked: writing directly to shared /tmp outside private scratch dir.
-	sharedTmpEscape := filepath.Join(os.TempDir(), "euler-ultra-escape-"+newID()+".txt")
-	t.Cleanup(func() { _ = os.Remove(sharedTmpEscape) })
-	_, err = e.shell(context.Background(), Agent{ID: "sen-1"}, "echo pwn > "+shellPOSIXQuote(sharedTmpEscape))
-	if err == nil {
-		t.Fatal("expected /tmp escape write to fail")
-	}
-	if _, statErr := os.Stat(sharedTmpEscape); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("/tmp escape file must not exist, stat err=%v", statErr)
-	}
-}
-
-func TestShellReadOnlyPreventsRedirectionsAndMutations(t *testing.T) {
-	ws := t.TempDir()
-	existing := filepath.Join(ws, "keep.txt")
-	if err := os.WriteFile(existing, []byte("original-content\n"), 0o644); err != nil {
-		t.Fatalf("write keep.txt: %v", err)
-	}
-
-	e, store := testNewShellEngine(t, Policy{})
-	testSeedAgentAndTask(t, store,
-		&Agent{ID: "jun-ro", Role: "junior", Status: "running", TaskID: "t-ro", Path: ws},
-		&Task{ID: "t-ro", Title: "audit", Status: "running", ReadOnly: true},
-	)
-
-	// Pure reads and /dev/null redirection must succeed.
-	out, err := e.shell(context.Background(), Agent{ID: "jun-ro"}, "cat keep.txt 2>/dev/null")
-	if err != nil {
-		t.Fatalf("readonly read failed: %v\noutput:\n%s", err, out)
-	}
-	if !strings.Contains(out, "original-content") {
-		t.Fatalf("expected original-content, got:\n%s", out)
-	}
-
-	// All mutation attempts must fail closed and leave filesystem untouched.
-	mutations := []struct {
-		name string
-		cmd  string
-	}{
-		{"redirect new file", "echo bad > new.txt"},
-		{"redirect overwrite existing", "echo bad > keep.txt"},
-		{"redirect append existing", "echo bad >> keep.txt"},
-		{"truncate existing", "truncate -s 0 keep.txt"},
-		{"remove existing", "rm keep.txt"},
-		{"mkdir", "mkdir subdir"},
-		{"rename existing", "mv keep.txt moved.txt"},
-		{"chmod existing", "chmod 777 keep.txt"},
-		{"touch new", "touch touched.txt"},
-		{"git alias write bypass", "git -c alias.pwn='!echo bad > keep.txt' pwn"},
-	}
-
-	for _, tc := range mutations {
-		t.Run(tc.name, func(t *testing.T) {
-			out, err := e.shell(context.Background(), Agent{ID: "jun-ro"}, tc.cmd)
-			if err == nil {
-				t.Fatalf("expected readonly command %q to fail, output:\n%s", tc.cmd, out)
-			}
-		})
-	}
-
-	// Verify keep.txt is completely unchanged and no extra files were created.
-	got, err := os.ReadFile(existing)
-	if err != nil {
-		t.Fatalf("read keep.txt: %v", err)
-	}
-	if string(got) != "original-content\n" {
-		t.Fatalf("keep.txt was modified in READONLY mode: %q", string(got))
-	}
-	entries, err := os.ReadDir(ws)
-	if err != nil {
-		t.Fatalf("readdir: %v", err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "keep.txt" {
-		t.Fatalf("unexpected files created in READONLY workspace: %v", entries)
-	}
-}
-
-func TestShellNoCredentialsInChildEnvAndNoGitParentBypass(t *testing.T) {
-	// Plant synthetic secret env vars in parent process to confirm zero leakage.
-	t.Setenv("DEEPSEEK_API_KEY", "sk-test-deepseek-canary")
-	t.Setenv("OPENCODE_API_KEY", "oc-test-opencode-canary")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-test-secret-canary")
-	t.Setenv("SSH_AUTH_SOCK", "/tmp/canary-ssh-agent.sock")
-
-	outer := t.TempDir()
-	// Initialize a git repository in outer, and bind Agent.Path to non-repo child.
-	gitInit := exec.Command("git", "init", "-q", outer)
-	if err := gitInit.Run(); err != nil {
-		t.Fatalf("git init parent: %v", err)
-	}
-	childWS := filepath.Join(outer, "child-checkout")
-	if err := os.MkdirAll(childWS, 0o755); err != nil {
-		t.Fatalf("mkdir child: %v", err)
-	}
-
-	e, store := testNewShellEngine(t, Policy{})
-	testSeedAgentAndTask(t, store,
-		&Agent{ID: "sen-env", Role: "senior", Status: "running", TaskID: "t1", Path: childWS},
-		&Task{ID: "t1", Title: "env-check", Status: "running"},
-	)
-
-	out, err := e.shell(context.Background(), Agent{ID: "sen-env"}, "env")
-	if err != nil {
-		t.Fatalf("env command failed: %v\n%s", err, out)
-	}
-	for _, secret := range []string{
-		"DEEPSEEK_API_KEY",
-		"sk-test-deepseek-canary",
-		"OPENCODE_API_KEY",
-		"oc-test-opencode-canary",
-		"AWS_SECRET_ACCESS_KEY",
-		"aws-test-secret-canary",
-		"SSH_AUTH_SOCK",
-		"canary-ssh-agent",
-		sandboxHelperEnv,
-	} {
-		if strings.Contains(out, secret) {
-			t.Fatalf("child env leaked %q:\n%s", secret, out)
+	// Verify AF_INET socket creation is NOT blocked (required for ssh / remote exec).
+	if _, err := exec.LookPath("python3"); err == nil {
+		sockOut, err := e.shell(context.Background(), Agent{ID: "sen-1"}, `python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.close(); print("socket-ok")'`)
+		if err != nil || !strings.Contains(sockOut, "socket-ok") {
+			t.Fatalf("expected AF_INET socket creation to succeed, err=%v output:\n%s", err, sockOut)
 		}
 	}
-	if !strings.Contains(out, "GIT_CONFIG_NOSYSTEM=1") || !strings.Contains(out, "GIT_CONFIG_GLOBAL=/dev/null") {
-		t.Fatalf("expected git config isolation env vars, got:\n%s", out)
-	}
 
-	// Git must NOT walk up into outer/.git due to GIT_CEILING_DIRECTORIES.
-	gitOut, err := e.shell(context.Background(), Agent{ID: "sen-env"}, "git rev-parse --show-toplevel")
-	if err == nil {
-		t.Fatalf("expected git rev-parse to fail in non-repo child (blocked from parent repo), got:\n%s", gitOut)
-	}
-
-	// A git repository directly inside Agent.Path must still work cleanly.
-	if err := exec.Command("git", "init", "-q", childWS).Run(); err != nil {
-		t.Fatalf("git init child: %v", err)
-	}
-	testSeedAgentAndTask(t, store,
-		&Agent{ID: "sen-env-repo", Role: "senior", Status: "running", TaskID: "t2", Path: childWS},
-		&Task{ID: "t2", Title: "env-repo-check", Status: "running"},
-	)
-	statusOut, err := e.shell(context.Background(), Agent{ID: "sen-env-repo"}, "git status --short")
-	if err != nil {
-		t.Fatalf("expected git status inside bound workspace repo to work: %v\n%s", err, statusOut)
-	}
-}
-
-func TestShellBlocksRawNetworkEscape(t *testing.T) {
-	ws := t.TempDir()
-	e, store := testNewShellEngine(t, Policy{})
-	testSeedAgentAndTask(t, store,
-		&Agent{ID: "sen-net", Role: "senior", Status: "running", TaskID: "t1", Path: ws},
-		&Task{ID: "t1", Title: "net-check", Status: "running"},
-	)
-
-	// Attempt to create an IPv4 socket (never reaches any network; seccomp blocks socket(AF_INET)).
-	cmd := `bash -c 'exec 3<>/dev/tcp/127.0.0.1/1'`
-	if _, err := exec.LookPath("python3"); err == nil {
-		cmd = `python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)'`
-	}
-	out, err := e.shell(context.Background(), Agent{ID: "sen-net"}, cmd)
-	if err == nil {
-		t.Fatalf("expected AF_INET socket creation to be blocked by seccomp, output:\n%s", out)
+	// Verify Go toolchain works directly if installed.
+	if _, statErr := exec.LookPath("go"); statErr == nil {
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/directtest\n\ngo 1.21\n"), 0o644); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "add_test.go"), []byte("package directtest\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { if 1+1 != 2 { t.Fail() } }\n"), 0o644); err != nil {
+			t.Fatalf("write add_test.go: %v", err)
+		}
+		goOut, err := e.shell(context.Background(), Agent{ID: "sen-1"}, "go version && go test -v ./...")
+		if err != nil || !strings.Contains(goOut, "PASS") {
+			t.Fatalf("expected go test PASS, err=%v output:\n%s", err, goOut)
+		}
 	}
 }
 
@@ -465,33 +311,6 @@ func TestShellBoundedOutput(t *testing.T) {
 	if len(out) > shellMaxOutputBytes+256 {
 		t.Fatalf("output exceeded bounded cap: got %d bytes", len(out))
 	}
-}
-
-func TestShellSandboxUnavailableFailsClosed(t *testing.T) {
-	ws := t.TempDir()
-	e, store := testNewShellEngine(t, Policy{})
-	testSeedAgentAndTask(t, store,
-		&Agent{ID: "sen-fb", Role: "senior", Status: "running", TaskID: "t1", Path: ws},
-		&Task{ID: "t1", Title: "fallback-check", Status: "running"},
-	)
-
-	origProbe := shellSandboxProbeFn
-	shellSandboxProbeFn = func() error { return errors.New("landlock disabled on kernel") }
-	t.Cleanup(func() { shellSandboxProbeFn = origProbe })
-
-	_, err := e.shell(context.Background(), Agent{ID: "sen-fb"}, "touch should-not-exist")
-	if err == nil {
-		t.Fatal("expected fail-closed error when sandbox isolation is unavailable")
-	}
-	if _, statErr := os.Stat(filepath.Join(ws, "should-not-exist")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatal("command executed despite unavailable sandbox")
-	}
-	_ = store.View(func(st *State) error {
-		if len(st.Leases) != 0 {
-			t.Fatalf("expected 0 leases on fail-closed error, got %d", len(st.Leases))
-		}
-		return nil
-	})
 }
 
 func TestShellRemoteHostModeExclusiveLeaseWithFakeCLI(t *testing.T) {
@@ -984,157 +803,6 @@ func TestShellPostAcquisitionRevalidation(t *testing.T) {
 			return nil
 		})
 	})
-}
-
-func TestShellLocalReadConfinementAndSkillsAndGoPath(t *testing.T) {
-	// Fully isolated fake HOME + outside dir so real user files are never touched.
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("EULER_SKILLS_DIR", "")
-
-	outsideDir := t.TempDir()
-	ws := t.TempDir()
-
-	// Create synthetic user home credentials and env files that MUST be unreadable.
-	secretFiles := map[string]string{
-		filepath.Join(fakeHome, ".euler", "auth.json"):            `{"deepseek":"canary-secret-1"}`,
-		filepath.Join(fakeHome, ".euler", "chatgpt", "auth.json"): `{"refresh_token":"canary-secret-2"}`,
-		filepath.Join(fakeHome, ".bashrc"):                        "export SECRET_CANARY=bashrc-secret\n",
-		filepath.Join(fakeHome, ".env"):                           "API_SECRET=dotenv-secret\n",
-		filepath.Join(fakeHome, ".ssh", "id_rsa"):                 "PRIVATE-KEY-CANARY\n",
-		filepath.Join(outsideDir, "other-secret.txt"):             "outside-secret-canary\n",
-	}
-	for p, content := range secretFiles {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatalf("mkdir secret parent: %v", err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-			t.Fatalf("write secret canary: %v", err)
-		}
-	}
-
-	// Create synthetic global and project skills that MUST be readable (but global skill NOT writable).
-	globalSkill := filepath.Join(fakeHome, ".euler", "skills", "demo-skill", "SKILL.md")
-	globalSkillRef := filepath.Join(fakeHome, ".euler", "skills", "demo-skill", "references", "guide.md")
-	localSkill := filepath.Join(ws, ".euler", "skills", "local-skill", "SKILL.md")
-	for p, content := range map[string]string{
-		globalSkill:    "---\nname: demo-skill\ndescription: demo\n---\nGLOBAL-SKILL-OK\n",
-		globalSkillRef: "GLOBAL-SKILL-REF-OK\n",
-		localSkill:     "---\nname: local-skill\ndescription: local\n---\nLOCAL-SKILL-OK\n",
-	} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatalf("mkdir skill parent: %v", err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatalf("write skill: %v", err)
-		}
-	}
-
-	// Plant malicious symlinks inside workspace and workspace skills pointing to home auth.json.
-	wsSymlinkAttack := filepath.Join(ws, "steal-auth")
-	if err := os.Symlink(filepath.Join(fakeHome, ".euler", "auth.json"), wsSymlinkAttack); err != nil {
-		t.Fatalf("symlink attack: %v", err)
-	}
-	evilSkillDir := filepath.Join(ws, ".euler", "skills", "evil-skill")
-	if err := os.MkdirAll(evilSkillDir, 0o755); err != nil {
-		t.Fatalf("mkdir evil skill: %v", err)
-	}
-	evilSkillLink := filepath.Join(evilSkillDir, "SKILL.md")
-	if err := os.Symlink(filepath.Join(fakeHome, ".euler", "auth.json"), evilSkillLink); err != nil {
-		t.Fatalf("evil skill symlink: %v", err)
-	}
-
-	e, store := testNewShellEngine(t, Policy{})
-	testSeedAgentAndTask(t, store,
-		&Agent{ID: "sen-iso", Role: "senior", Status: "running", TaskID: "t1", Project: ws, Path: ws},
-		&Task{ID: "t1", Title: "iso", Status: "running", Project: ws},
-	)
-
-	// 1. Verify sanitized PATH includes /usr/local/go/bin and ordinary ABI v1 reads/writes work.
-	out, err := e.shell(context.Background(), Agent{ID: "sen-iso"}, `
-set -eu
-echo "PATH=$PATH"
-mkdir -p dirA dirB
-echo "hello" > dirA/file.txt
-echo "world" >> dirA/file.txt
-cp dirA/file.txt dirB/copy.txt
-mv dirA/file.txt dirA/renamed.txt
-cat dirA/renamed.txt
-cat dirB/copy.txt
-rm dirB/copy.txt
-`)
-	if err != nil {
-		t.Fatalf("ordinary ABI1 reads/writes failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(out, "/usr/local/go/bin") {
-		t.Fatalf("expected /usr/local/go/bin in sanitized PATH, got:\n%s", out)
-	}
-	if !strings.Contains(out, "hello") || !strings.Contains(out, "world") {
-		t.Fatalf("expected written/read contents, got:\n%s", out)
-	}
-
-	// 2. Verify Go toolchain works inside sandbox if /usr/local/go/bin/go is installed.
-	if _, statErr := os.Stat("/usr/local/go/bin/go"); statErr == nil {
-		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/sandboxtest\n\ngo 1.21\n"), 0o644); err != nil {
-			t.Fatalf("write go.mod: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "add_test.go"), []byte("package sandboxtest\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { if 1+1 != 2 { t.Fail() } }\n"), 0o644); err != nil {
-			t.Fatalf("write add_test.go: %v", err)
-		}
-		goOut, err := e.shell(context.Background(), Agent{ID: "sen-iso"}, "go version && go test -v ./...")
-		if err != nil {
-			t.Fatalf("expected go version and go test to work under Landlock ABI1: %v\n%s", err, goOut)
-		}
-		if !strings.Contains(goOut, "PASS") {
-			t.Fatalf("expected go test PASS, got:\n%s", goOut)
-		}
-	}
-
-	// 3. Verify global and local skill files are readable, while global skill dir is NOT writable.
-	skillOut, err := e.shell(context.Background(), Agent{ID: "sen-iso"},
-		fmt.Sprintf("cat %s && cat %s && cat %s",
-			shellPOSIXQuote(globalSkill),
-			shellPOSIXQuote(globalSkillRef),
-			shellPOSIXQuote(localSkill),
-		),
-	)
-	if err != nil {
-		t.Fatalf("expected skill files to be readable: %v\n%s", err, skillOut)
-	}
-	for _, want := range []string{"GLOBAL-SKILL-OK", "GLOBAL-SKILL-REF-OK", "LOCAL-SKILL-OK"} {
-		if !strings.Contains(skillOut, want) {
-			t.Fatalf("expected %q in skill output, got:\n%s", want, skillOut)
-		}
-	}
-	if _, err := e.shell(context.Background(), Agent{ID: "sen-iso"}, "echo tampered >> "+shellPOSIXQuote(globalSkill)); err == nil {
-		t.Fatal("expected write to global skill file to be denied")
-	}
-
-	// 4. Verify ALL user home creds, env files, outside files, symlink attacks, and parent /proc environ are DENIED.
-	blockedReads := []string{
-		filepath.Join(fakeHome, ".euler", "auth.json"),
-		filepath.Join(fakeHome, ".euler", "chatgpt", "auth.json"),
-		filepath.Join(fakeHome, ".bashrc"),
-		filepath.Join(fakeHome, ".env"),
-		filepath.Join(fakeHome, ".ssh", "id_rsa"),
-		filepath.Join(outsideDir, "other-secret.txt"),
-		wsSymlinkAttack,
-		evilSkillLink,
-		fmt.Sprintf("/proc/%d/environ", os.Getpid()),
-	}
-	for _, target := range blockedReads {
-		t.Run("deny_read_"+filepath.Base(target), func(t *testing.T) {
-			out, err := e.shell(context.Background(), Agent{ID: "sen-iso"}, "cat "+shellPOSIXQuote(target))
-			if err == nil {
-				t.Fatalf("expected read of %q to be denied by Landlock, output:\n%s", target, out)
-			}
-			for _, canary := range []string{"canary-secret", "bashrc-secret", "dotenv-secret", "PRIVATE-KEY-CANARY", "outside-secret-canary"} {
-				if strings.Contains(out, canary) {
-					t.Fatalf("leaked secret %q from %q:\n%s", canary, target, out)
-				}
-			}
-		})
-	}
 }
 
 func TestShellRemoteCLIContractAndWorkdirMultiline(t *testing.T) {

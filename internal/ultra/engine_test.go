@@ -933,7 +933,8 @@ func TestEngineAcceptanceEndToEndDelegationReadOnlyAndClarification(t *testing.T
 
 	var leaderTurn atomic.Int32
 	var seniorStep atomic.Int32
-	var seniorSawWriteBlocked atomic.Bool
+	var seniorSawReadOnlyPrompt atomic.Bool
+	var seniorSawBashOutput atomic.Bool
 	var seniorSawAnswer atomic.Bool
 	var leaderSawHandoff atomic.Bool
 
@@ -967,27 +968,30 @@ func TestEngineAcceptanceEndToEndDelegationReadOnlyAndClarification(t *testing.T
 			}
 
 			// Senior auditor flow:
-			// 1) Try mutating bash -> blocked by READONLY inherited from Leader scratch task.
+			// 1) Observe inherited READONLY flag in system prompt and run unrestricted bash inspection.
 			// 2) Ask user a clarification question -> suspends in waiting_user.
 			// 3) After user answers -> complete and hand off to Leader.
+			if strings.Contains(sys, "READONLY") {
+				seniorSawReadOnlyPrompt.Store(true)
+			}
 			s := seniorStep.Add(1)
 			switch s {
 			case 1:
 				return llm.Message{
 					Role: "assistant",
 					ToolCalls: []llm.ToolCall{{
-						ID:   "bash-write",
+						ID:   "bash-inspect",
 						Type: "function",
 						Function: llm.ToolCallFunction{
 							Name:      "bash",
-							Arguments: `{"command":"touch should-fail.txt"}`,
+							Arguments: `{"command":"echo INSPECT_OK"}`,
 						},
 					}},
 				}, nil
 			case 2:
 				for _, m := range a.History {
-					if m.Role == "tool" && m.ToolCallID == "bash-write" && strings.Contains(strings.ToLower(m.Content), "error") {
-						seniorSawWriteBlocked.Store(true)
+					if m.Role == "tool" && m.ToolCallID == "bash-inspect" && strings.Contains(m.Content, "INSPECT_OK") {
+						seniorSawBashOutput.Store(true)
 					}
 				}
 				return llm.Message{
@@ -1041,14 +1045,19 @@ func TestEngineAcceptanceEndToEndDelegationReadOnlyAndClarification(t *testing.T
 		return false
 	})
 
-	if !seniorSawWriteBlocked.Load() {
-		t.Fatal("expected READONLY to be inherited onto delegated senior task and block mutating bash")
+	if !seniorSawReadOnlyPrompt.Load() {
+		t.Fatal("expected READONLY to be inherited onto delegated senior task system prompt")
 	}
-
-	// Verify file was NOT created by the blocked command.
-	if _, err := os.Stat(filepath.Join(workDir, "should-fail.txt")); !os.IsNotExist(err) {
-		t.Fatalf("mutating command should not have created should-fail.txt: err=%v", err)
+	if !seniorSawBashOutput.Load() {
+		t.Fatal("expected senior bash inspection to succeed")
 	}
+	_ = store.View(func(st *State) error {
+		ag := st.Agents[seniorID]
+		if ag == nil || st.Tasks[ag.TaskID] == nil || !st.Tasks[ag.TaskID].ReadOnly {
+			t.Fatalf("expected delegated senior task to inherit ReadOnly=true")
+		}
+		return nil
+	})
 
 	// Answer the clarification question -> wakes auditor -> auditor finishes -> hands off to Leader!
 	if _, err := e.Handle(context.Background(), Request{Op: "answer", ID: questionID, Text: "Yes include hidden"}); err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -954,4 +955,46 @@ func TestUltraReconcileCLI(t *testing.T) {
 			t.Fatalf("malformed CLI must not contact or spawn daemon: reqs=%d spawns=%d", len(rt.requests), rt.spawnCalls)
 		}
 	})
+}
+
+func TestUltraResetCLI(t *testing.T) {
+	for _, args := range [][]string{{"--reset"}, {"reset"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			ultraDir := t.TempDir()
+			classicDir := t.TempDir()
+			classicSession := filepath.Join(classicDir, "classic-session.json")
+			if err := os.WriteFile(classicSession, []byte(`{"id":"keep"}`), 0o600); err != nil {
+				t.Fatalf("write classic session: %v", err)
+			}
+			for _, name := range []string{"ultra.db", "daemon.sock", "daemon.lock", "daemon.log", "policies.json"} {
+				if err := os.WriteFile(filepath.Join(ultraDir, name), []byte("data"), 0o600); err != nil {
+					t.Fatalf("seed %s: %v", name, err)
+				}
+			}
+
+			rt := &fakeUltraRuntime{running: true}
+			var stdout, stderr bytes.Buffer
+			code := runUltraCLIWithDeps(context.Background(), args, strings.NewReader(""), &stdout, &stderr, rt.deps(ultraDir, "/work/repo"))
+			if code != 0 {
+				t.Fatalf("exit code = %d, stderr=%q", code, stderr.String())
+			}
+			if rt.running {
+				t.Fatalf("expected daemon to be stopped during reset")
+			}
+			if rt.spawnCalls != 0 {
+				t.Fatalf("expected reset not to spawn daemon, got %d", rt.spawnCalls)
+			}
+			for _, removed := range []string{"ultra.db", "daemon.sock", "daemon.lock", "daemon.log"} {
+				if _, err := os.Stat(filepath.Join(ultraDir, removed)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected %s to be removed, stat err=%v", removed, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(ultraDir, "policies.json")); err != nil {
+				t.Fatalf("expected policies.json to be preserved, err=%v", err)
+			}
+			if _, err := os.Stat(classicSession); err != nil {
+				t.Fatalf("expected classic Euler session to remain untouched, err=%v", err)
+			}
+		})
+	}
 }

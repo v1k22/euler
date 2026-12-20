@@ -11,610 +11,29 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
-	"euler/internal/skills"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	sandboxHelperEnv     = "EULER_ULTRA_SANDBOX_HELPER"
-	sandboxConfigMaxSize = 2 * 1024 * 1024 // 2 MiB max config payload over pipe
-	sandboxErrMaxSize    = 8 * 1024
-
 	shellMaxOutputBytes     = 64 * 1024
 	shellRemoteMaxJSONBytes = 4 * 1024 * 1024 // 4 MiB bounded JSON parse cap for remote CLI stdout
 	shellRemoteMaxErrBytes  = 64 * 1024       // 64 KiB bounded diagnostic stderr for remote CLI
-
-	// Landlock UAPI constants (Linux 5.13+ ABI v1 through v4).
-	landlockCreateRulesetVersion = 1 << 0
-
-	landlockAccessFSExecute    uint64 = 1 << 0
-	landlockAccessFSWriteFile  uint64 = 1 << 1
-	landlockAccessFSReadFile   uint64 = 1 << 2
-	landlockAccessFSReadDir    uint64 = 1 << 3
-	landlockAccessFSRemoveDir  uint64 = 1 << 4
-	landlockAccessFSRemoveFile uint64 = 1 << 5
-	landlockAccessFSMakeChar   uint64 = 1 << 6
-	landlockAccessFSMakeDir    uint64 = 1 << 7
-	landlockAccessFSMakeReg    uint64 = 1 << 8
-	landlockAccessFSMakeSock   uint64 = 1 << 9
-	landlockAccessFSMakeFifo   uint64 = 1 << 10
-	landlockAccessFSMakeBlock  uint64 = 1 << 11
-	landlockAccessFSMakeSym    uint64 = 1 << 12
-	landlockAccessFSRefer      uint64 = 1 << 13 // ABI v2 (Linux 5.19+)
-	landlockAccessFSTruncate   uint64 = 1 << 14 // ABI v3 (Linux 6.2+)
-
-	// Landlock access rights valid on non-directory inodes (files/devices).
-	// Passing directory-only rights on a non-directory fails with EINVAL on ABI v1+.
-	landlockFileAccessMask uint64 = landlockAccessFSExecute |
-		landlockAccessFSWriteFile |
-		landlockAccessFSReadFile |
-		landlockAccessFSTruncate
-
-	landlockReadOnlyDirMask uint64 = landlockAccessFSReadFile |
-		landlockAccessFSReadDir
-
-	landlockReadExecDirMask uint64 = landlockAccessFSReadFile |
-		landlockAccessFSReadDir |
-		landlockAccessFSExecute
-
-	landlockAccessNetBindTCP    uint64 = 1 << 0 // ABI v4 (Linux 6.7+)
-	landlockAccessNetConnectTCP uint64 = 1 << 1 // ABI v4 (Linux 6.7+)
-
-	// Seccomp-BPF UAPI constants.
-	bpfLD  = 0x00
-	bpfW   = 0x00
-	bpfABS = 0x20
-	bpfJMP = 0x05
-	bpfJEQ = 0x10
-	bpfK   = 0x00
-	bpfRET = 0x06
-
-	seccompRetAllow = 0x7fff0000
-	seccompRetErrno = 0x00050000
-
-	seccompDataOffsetNr      = 0
-	seccompDataOffsetArch    = 4
-	seccompDataOffsetArg0Lo  = 16
-	seccompDataOffsetArg0Hi  = 20
-	seccompAuditArchX86_64   = 0xc000003e
-	seccompAuditArchAArch64  = 0xc00000b7
-	seccompSysIOUringSetup64 = 425
 )
 
-// Test-overridable execution parameters (production defaults are safe and bounded).
+// Test-overridable execution parameters (production defaults are bounded).
 var (
-	shellCommandTimeout   = 60 * time.Second
-	shellRemoteWaitGrace  = 5 * time.Second
-	shellKillGrace        = 500 * time.Millisecond
-	shellReapGrace        = 2 * time.Second
-	shellSandboxProbeFn   = sandboxCheckSupport
-	shellDiscoverSkillsFn = func(workDir string) []skills.Skill {
-		return skills.DiscoverAll(workDir, os.Getenv("EULER_SKILLS_DIR"), ultraImportSkillsEnabled())
-	}
-	shellRemoteBinary = "remote"
-	shellRemoteCmdFn  = shellBuildRemoteCommand
+	shellCommandTimeout  = 60 * time.Second
+	shellRemoteWaitGrace = 5 * time.Second
+	shellKillGrace       = 500 * time.Millisecond
+	shellReapGrace       = 2 * time.Second
+	shellRemoteBinary    = "remote"
+	shellRemoteCmdFn     = shellBuildRemoteCommand
 )
-
-type sandboxConfig struct {
-	BashPath       string   `json:"bash_path"`
-	WorkDir        string   `json:"work_dir"`
-	ScratchDir     string   `json:"scratch_dir"`
-	ReadOnlyPaths  []string `json:"read_only_paths,omitempty"`
-	ToolchainPaths []string `json:"toolchain_paths,omitempty"`
-	Command        string   `json:"command"`
-	Env            []string `json:"env"`
-	ReadOnly       bool     `json:"read_only"`
-}
-
-func init() {
-	if os.Getenv(sandboxHelperEnv) == "1" {
-		runSandboxHelperAndExit()
-	}
-}
-
-// runSandboxHelperAndExit executes inside the re-exec'd child process before
-// execve'ing bash. It locks the OS thread, opens the canonical workspace
-// directory without following a final symlink, applies Linux Landlock read/write
-// confinement and Seccomp-BPF network/read-only syscall filtering, and then
-// replaces the process image with bash. Any setup failure reports an error over
-// the CLOEXEC error pipe (fd 4) and exits fail-closed without running bash.
-func runSandboxHelperAndExit() {
-	_ = os.Unsetenv(sandboxHelperEnv)
-
-	cfgFile := os.NewFile(3, "sandbox-cfg")
-	errFile := os.NewFile(4, "sandbox-err")
-	if errFile != nil {
-		unix.CloseOnExec(int(errFile.Fd()))
-	}
-
-	fail := func(format string, args ...any) {
-		msg := fmt.Sprintf(format, args...)
-		if errFile != nil {
-			_, _ = io.WriteString(errFile, msg)
-			_ = errFile.Close()
-		} else {
-			_, _ = fmt.Fprintln(os.Stderr, msg)
-		}
-		os.Exit(126)
-	}
-
-	if cfgFile == nil {
-		fail("missing sandbox configuration pipe")
-	}
-	rawCfg, err := io.ReadAll(io.LimitReader(cfgFile, sandboxConfigMaxSize+1))
-	_ = cfgFile.Close()
-	if err != nil {
-		fail("read sandbox config: %v", err)
-	}
-	if len(rawCfg) > sandboxConfigMaxSize {
-		fail("sandbox config exceeds maximum size")
-	}
-
-	var cfg sandboxConfig
-	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
-		fail("decode sandbox config: %v", err)
-	}
-	if cfg.BashPath == "" || cfg.WorkDir == "" || cfg.Command == "" {
-		fail("incomplete sandbox config")
-	}
-
-	// Pin this goroutine to one OS thread so PR_SET_NO_NEW_PRIVS, Landlock,
-	// Seccomp, and unix.Exec all apply to the exact thread that becomes bash.
-	runtime.LockOSThread()
-
-	// Open the canonical workspace directory once with O_NOFOLLOW and reuse that
-	// exact fd for both fchdir and the Landlock workspace rule.
-	workFd, err := unix.Open(cfg.WorkDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		fail("open workspace: %v", err)
-	}
-	if err := unix.Fchdir(workFd); err != nil {
-		_ = unix.Close(workFd)
-		fail("fchdir workspace: %v", err)
-	}
-
-	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		_ = unix.Close(workFd)
-		fail("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
-	}
-
-	if err := sandboxApplyLandlock(cfg, workFd); err != nil {
-		_ = unix.Close(workFd)
-		fail("landlock confinement failed: %v", err)
-	}
-	_ = unix.Close(workFd)
-
-	if err := sandboxApplySeccomp(cfg.ReadOnly); err != nil {
-		fail("seccomp confinement failed: %v", err)
-	}
-
-	argv := []string{"bash", "--noprofile", "--norc", "-c", cfg.Command}
-	if err := unix.Exec(cfg.BashPath, argv, cfg.Env); err != nil {
-		fail("exec %s: %v", cfg.BashPath, err)
-	}
-	fail("exec unexpectedly returned")
-}
-
-func sandboxLandlockABI() (int, error) {
-	r1, _, errno := unix.Syscall(
-		unix.SYS_LANDLOCK_CREATE_RULESET,
-		0,
-		0,
-		landlockCreateRulesetVersion,
-	)
-	if errno != 0 {
-		return 0, errno
-	}
-	return int(r1), nil
-}
-
-func sandboxCheckSupport() error {
-	if runtime.GOOS != "linux" {
-		return fmt.Errorf("sandbox requires linux (got %s)", runtime.GOOS)
-	}
-	if _, err := sandboxNativeAuditArch(); err != nil {
-		return err
-	}
-	abi, err := sandboxLandlockABI()
-	if err != nil || abi < 1 {
-		return fmt.Errorf("linux landlock confinement unavailable (abi=%d err=%v)", abi, err)
-	}
-	return nil
-}
-
-func sandboxHandledFSMask(abi int) uint64 {
-	// Handle read, execute, and all write/mutation rights so local children can
-	// access only explicitly allowlisted workspace, runtime/toolchain, and skill paths.
-	// On ABI v1 this stays strictly within bits 0..12 so ordinary reads and writes work.
-	mask := landlockAccessFSExecute |
-		landlockAccessFSWriteFile |
-		landlockAccessFSReadFile |
-		landlockAccessFSReadDir |
-		landlockAccessFSRemoveDir |
-		landlockAccessFSRemoveFile |
-		landlockAccessFSMakeChar |
-		landlockAccessFSMakeDir |
-		landlockAccessFSMakeReg |
-		landlockAccessFSMakeSock |
-		landlockAccessFSMakeFifo |
-		landlockAccessFSMakeBlock |
-		landlockAccessFSMakeSym
-	if abi >= 2 {
-		mask |= landlockAccessFSRefer
-	}
-	if abi >= 3 {
-		mask |= landlockAccessFSTruncate
-	}
-	return mask
-}
-
-func sandboxApplyLandlock(cfg sandboxConfig, workFd int) error {
-	abi, err := sandboxLandlockABI()
-	if err != nil || abi < 1 {
-		return fmt.Errorf("landlock unsupported on kernel (abi=%d err=%v)", abi, err)
-	}
-
-	handledFS := sandboxHandledFSMask(abi)
-	var handledNet uint64
-	if abi >= 4 {
-		handledNet = landlockAccessNetBindTCP | landlockAccessNetConnectTCP
-	}
-
-	attr := unix.LandlockRulesetAttr{
-		Access_fs:  handledFS,
-		Access_net: handledNet,
-	}
-	attrSize := uintptr(8)
-	if handledNet != 0 {
-		attrSize = 16
-	}
-
-	r1, _, errno := unix.Syscall(
-		unix.SYS_LANDLOCK_CREATE_RULESET,
-		uintptr(unsafe.Pointer(&attr)),
-		attrSize,
-		0,
-	)
-	if errno != 0 {
-		return fmt.Errorf("landlock_create_ruleset: %w", errno)
-	}
-	rulesetFd := int(r1)
-	defer unix.Close(rulesetFd)
-
-	readOnlyAccess := handledFS & landlockReadOnlyDirMask
-	readExecAccess := handledFS & landlockReadExecDirMask
-	rwDirAccess := handledFS &^ (landlockAccessFSMakeChar | landlockAccessFSMakeBlock)
-
-	// 1. Safe device nodes (required /dev/null supports both </dev/null and >/dev/null).
-	nullAccess := handledFS & (landlockAccessFSReadFile | landlockAccessFSWriteFile | landlockAccessFSTruncate)
-	if err := sandboxAddPathRule(rulesetFd, "/dev/null", nullAccess, true); err != nil {
-		return fmt.Errorf("landlock rule /dev/null: %w", err)
-	}
-	for _, dev := range []struct {
-		path   string
-		access uint64
-	}{
-		{"/dev/zero", handledFS & landlockAccessFSReadFile},
-		{"/dev/urandom", handledFS & landlockAccessFSReadFile},
-		{"/dev/random", handledFS & landlockAccessFSReadFile},
-		{"/dev/full", handledFS & (landlockAccessFSReadFile | landlockAccessFSWriteFile | landlockAccessFSTruncate)},
-		{"/dev/tty", handledFS & (landlockAccessFSReadFile | landlockAccessFSWriteFile)},
-	} {
-		if err := sandboxAddPathRule(rulesetFd, dev.path, dev.access, false); err != nil {
-			return fmt.Errorf("landlock rule %s: %w", dev.path, err)
-		}
-	}
-
-	// 2. Runtime and toolchain hierarchies (read + execute only).
-	for _, sysDir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"} {
-		if err := sandboxAddPathRule(rulesetFd, sysDir, readExecAccess, false); err != nil {
-			return fmt.Errorf("landlock rule %s: %w", sysDir, err)
-		}
-	}
-	if err := sandboxAddPathRule(rulesetFd, cfg.BashPath, readExecAccess, true); err != nil {
-		return fmt.Errorf("landlock rule bash %s: %w", cfg.BashPath, err)
-	}
-	for _, tcPath := range cfg.ToolchainPaths {
-		if err := sandboxAddPathRule(rulesetFd, tcPath, readExecAccess, false); err != nil {
-			return fmt.Errorf("landlock rule toolchain %s: %w", tcPath, err)
-		}
-	}
-
-	// 3. Minimal non-sensitive /etc config needed by glibc, dynamic linker, TLS, and git/go.
-	// Deliberately excludes /etc/environment, /etc/profile*, /etc/shadow, /etc/ssh, etc.
-	for _, etcPath := range []string{
-		"/etc/ld.so.cache",
-		"/etc/ld.so.conf",
-		"/etc/ld.so.conf.d",
-		"/etc/ld.so.preload",
-		"/etc/localtime",
-		"/etc/timezone",
-		"/etc/nsswitch.conf",
-		"/etc/passwd",
-		"/etc/group",
-		"/etc/hosts",
-		"/etc/protocols",
-		"/etc/services",
-		"/etc/resolv.conf",
-		"/etc/gai.conf",
-		"/etc/ssl",
-		"/etc/ca-certificates",
-		"/etc/ca-certificates.conf",
-		"/etc/pki",
-		"/etc/alternatives",
-		"/etc/terminfo",
-		"/etc/mime.types",
-		"/etc/magic",
-		"/etc/magic.mime",
-	} {
-		if err := sandboxAddPathRule(rulesetFd, etcPath, readOnlyAccess, false); err != nil {
-			return fmt.Errorf("landlock rule %s: %w", etcPath, err)
-		}
-	}
-
-	// 4. Safe non-secret kernel/CPU metadata needed by Go/Python/coreutils runtimes.
-	// Deliberately excludes /proc root and /proc/<pid>/environ.
-	for _, metaPath := range []string{
-		"/proc/cpuinfo",
-		"/proc/meminfo",
-		"/proc/stat",
-		"/proc/version",
-		"/proc/filesystems",
-		"/proc/sys/kernel/osrelease",
-		"/proc/sys/kernel/ngroups_max",
-		"/proc/sys/vm/overcommit_memory",
-		"/sys/devices/system/cpu",
-		"/sys/kernel/mm/transparent_hugepage",
-		"/sys/fs/cgroup",
-	} {
-		if err := sandboxAddPathRule(rulesetFd, metaPath, readOnlyAccess, false); err != nil {
-			return fmt.Errorf("landlock rule %s: %w", metaPath, err)
-		}
-	}
-
-	// 5. Explicit read-only skill files and skill directories.
-	for _, skillPath := range cfg.ReadOnlyPaths {
-		if err := sandboxAddPathRule(rulesetFd, skillPath, readOnlyAccess, false); err != nil {
-			return fmt.Errorf("landlock rule skill %s: %w", skillPath, err)
-		}
-	}
-
-	// 6. Bound workspace directory (exact fd used for fchdir).
-	workAccess := rwDirAccess
-	if cfg.ReadOnly {
-		workAccess = readExecAccess
-	}
-	if err := sandboxAddFdRule(rulesetFd, workFd, workAccess, true); err != nil {
-		return fmt.Errorf("landlock rule workspace: %w", err)
-	}
-
-	// 7. Private per-command scratch directory.
-	if cfg.ScratchDir != "" {
-		scratchAccess := rwDirAccess
-		if cfg.ReadOnly {
-			scratchAccess = readOnlyAccess
-		}
-		if err := sandboxAddPathRule(rulesetFd, cfg.ScratchDir, scratchAccess, true); err != nil {
-			return fmt.Errorf("landlock rule scratch: %w", err)
-		}
-	}
-
-	if _, _, errno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, uintptr(rulesetFd), 0, 0); errno != 0 {
-		return fmt.Errorf("landlock_restrict_self: %w", errno)
-	}
-	return nil
-}
-
-func sandboxAddPathRule(rulesetFd int, targetPath string, allowedAccess uint64, required bool) error {
-	if targetPath == "" || allowedAccess == 0 {
-		return nil
-	}
-	fd, err := unix.Open(targetPath, unix.O_PATH|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if !required && (errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)) {
-			return nil
-		}
-		return err
-	}
-	defer unix.Close(fd)
-
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	isDir := (st.Mode & unix.S_IFMT) == unix.S_IFDIR
-	return sandboxAddFdRule(rulesetFd, fd, allowedAccess, isDir)
-}
-
-func sandboxAddFdRule(rulesetFd, fd int, allowedAccess uint64, isDir bool) error {
-	if !isDir {
-		allowedAccess &= landlockFileAccessMask
-	}
-	if allowedAccess == 0 {
-		return nil
-	}
-	rule := unix.LandlockPathBeneathAttr{
-		Allowed_access: allowedAccess,
-		Parent_fd:      int32(fd),
-	}
-	_, _, errno := unix.Syscall6(
-		unix.SYS_LANDLOCK_ADD_RULE,
-		uintptr(rulesetFd),
-		unix.LANDLOCK_RULE_PATH_BENEATH,
-		uintptr(unsafe.Pointer(&rule)),
-		0,
-		0,
-		0,
-	)
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
-
-func sandboxNativeAuditArch() (uint32, error) {
-	switch runtime.GOARCH {
-	case "amd64":
-		return seccompAuditArchX86_64, nil
-	case "arm64":
-		return seccompAuditArchAArch64, nil
-	default:
-		return 0, fmt.Errorf("unsupported seccomp architecture %q", runtime.GOARCH)
-	}
-}
-
-func sandboxDenySyscalls(readOnly bool) []uint32 {
-	// Block local child network connections/listening, host Unix socket connections,
-	// io_uring bypass, and namespace/ptrace escape primitives.
-	deny := []uint32{
-		unix.SYS_CONNECT,
-		unix.SYS_BIND,
-		unix.SYS_LISTEN,
-		unix.SYS_ACCEPT,
-		unix.SYS_ACCEPT4,
-		seccompSysIOUringSetup64,
-		unix.SYS_PTRACE,
-		unix.SYS_PROCESS_VM_READV,
-		unix.SYS_PROCESS_VM_WRITEV,
-		unix.SYS_MOUNT,
-		unix.SYS_UMOUNT2,
-		unix.SYS_PIVOT_ROOT,
-		unix.SYS_UNSHARE,
-		unix.SYS_SETNS,
-	}
-
-	if !readOnly {
-		return deny
-	}
-
-	// Defense-in-depth for READONLY mode (closes Landlock ABI v1's missing
-	// truncate(2) interception and blocks metadata/fs mutation syscalls).
-	deny = append(deny,
-		unix.SYS_TRUNCATE,
-		unix.SYS_FTRUNCATE,
-		unix.SYS_UNLINKAT,
-		unix.SYS_MKDIRAT,
-		unix.SYS_RENAMEAT,
-		unix.SYS_RENAMEAT2,
-		unix.SYS_LINKAT,
-		unix.SYS_SYMLINKAT,
-		unix.SYS_MKNODAT,
-		unix.SYS_FCHMOD,
-		unix.SYS_FCHMODAT,
-		unix.SYS_FCHOWN,
-		unix.SYS_FCHOWNAT,
-		unix.SYS_UTIMENSAT,
-		unix.SYS_SETXATTR,
-		unix.SYS_LSETXATTR,
-		unix.SYS_FSETXATTR,
-		unix.SYS_REMOVEXATTR,
-		unix.SYS_LREMOVEXATTR,
-		unix.SYS_FREMOVEXATTR,
-	)
-
-	if runtime.GOARCH == "amd64" {
-		deny = append(deny, sandboxLegacyAMD64MutatingSyscalls()...)
-	}
-	return deny
-}
-
-func sandboxLegacyAMD64MutatingSyscalls() []uint32 {
-	// Numeric x86_64 syscall numbers avoid arch-specific compile mismatches while
-	// still blocking legacy non-*at filesystem mutation syscalls on amd64.
-	return []uint32{
-		82,  // rename
-		83,  // mkdir
-		84,  // rmdir
-		85,  // creat
-		86,  // link
-		87,  // unlink
-		88,  // symlink
-		90,  // chmod
-		92,  // chown
-		94,  // lchown
-		132, // utime
-		133, // mknod
-		235, // utimes
-		261, // futimesat
-	}
-}
-
-func sandboxBuildSeccompBPF(readOnly bool) ([]unix.SockFilter, error) {
-	arch, err := sandboxNativeAuditArch()
-	if err != nil {
-		return nil, err
-	}
-	deny := sandboxDenySyscalls(readOnly)
-	if len(deny) > 250 {
-		return nil, errors.New("seccomp filter exceeds BPF jump range")
-	}
-
-	retAllow := uint32(seccompRetAllow)
-	retEperm := uint32(seccompRetErrno | uint32(unix.EPERM))
-	retEacces := uint32(seccompRetErrno | uint32(unix.EACCES))
-
-	insns := make([]unix.SockFilter, 0, 13+len(deny))
-	// [0] Verify native architecture to block 32-bit/compat syscall table bypass.
-	insns = append(insns,
-		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompDataOffsetArch},
-		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: 1, Jf: 0, K: arch},
-		unix.SockFilter{Code: bpfRET | bpfK, K: retEperm},
-		// [3] Load syscall number.
-		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompDataOffsetNr},
-		// [4] Special-case SYS_SOCKET: allow AF_UNIX only; deny AF_INET/AF_INET6/AF_PACKET/etc.
-		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 6, K: uint32(unix.SYS_SOCKET)},
-		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompDataOffsetArg0Hi},
-		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 3, K: 0},
-		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompDataOffsetArg0Lo},
-		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 1, K: uint32(unix.AF_UNIX)},
-		unix.SockFilter{Code: bpfRET | bpfK, K: retAllow},
-		unix.SockFilter{Code: bpfRET | bpfK, K: retEacces},
-	)
-
-	n := len(deny)
-	for i, sc := range deny {
-		insns = append(insns, unix.SockFilter{
-			Code: bpfJMP | bpfJEQ | bpfK,
-			Jt:   uint8(n - i),
-			Jf:   0,
-			K:    sc,
-		})
-	}
-	insns = append(insns,
-		unix.SockFilter{Code: bpfRET | bpfK, K: retAllow},
-		unix.SockFilter{Code: bpfRET | bpfK, K: retEacces},
-	)
-	return insns, nil
-}
-
-func sandboxApplySeccomp(readOnly bool) error {
-	insns, err := sandboxBuildSeccompBPF(readOnly)
-	if err != nil {
-		return err
-	}
-	prog := unix.SockFprog{
-		Len:    uint16(len(insns)),
-		Filter: &insns[0],
-	}
-	if err := unix.Prctl(
-		unix.PR_SET_SECCOMP,
-		unix.SECCOMP_MODE_FILTER,
-		uintptr(unsafe.Pointer(&prog)),
-		0,
-		0,
-	); err != nil {
-		return fmt.Errorf("prctl(PR_SET_SECCOMP): %w", err)
-	}
-	return nil
-}
 
 // shellLimitedBuffer captures output up to a strict byte limit.
 type shellLimitedBuffer struct {
@@ -656,66 +75,13 @@ func (b *shellLimitedBuffer) snapshotBytes() ([]byte, bool) {
 	return out, b.truncated
 }
 
-// shellBuildLocalEnv constructs a clean allowlisted environment for local
-// sandboxed child processes. It NEVER inherits os.Environ(), ensuring zero user
-// API keys, tokens, SSH sockets, or host credentials reach child commands, and
-// locks down git config/alias/parent-repo traversal.
-func shellBuildLocalEnv(workDir, scratchDir string, readOnly bool) []string {
-	homeDir := scratchDir
-	tmpDir := scratchDir
-	if readOnly && homeDir == "" {
-		homeDir = "/nonexistent"
-		tmpDir = "/nonexistent"
-	}
-
-	parentDir := filepath.Dir(workDir)
-	env := []string{
-		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=" + homeDir,
-		"TMPDIR=" + tmpDir,
-		"TEMP=" + tmpDir,
-		"TMP=" + tmpDir,
-		"PWD=" + workDir,
-		"SHELL=/bin/bash",
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-		"TERM=dumb",
-		"PAGER=cat",
-		"GIT_PAGER=cat",
-		"GIT_CEILING_DIRECTORIES=" + parentDir,
-		"GIT_DISCOVERY_ACROSS_FILESYSTEM=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_ASKPASS=/bin/false",
-		"SSH_ASKPASS=/bin/false",
-		"GIT_SSH=/bin/false",
-		"GIT_SSH_COMMAND=/bin/false",
-		"GOTOOLCHAIN=local",
-		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, "xdg-config"),
-		"XDG_CACHE_HOME=" + filepath.Join(homeDir, "xdg-cache"),
-		"XDG_DATA_HOME=" + filepath.Join(homeDir, "xdg-data"),
-		"XDG_STATE_HOME=" + filepath.Join(homeDir, "xdg-state"),
-		"GOCACHE=" + filepath.Join(homeDir, "gocache"),
-		"GOPATH=" + filepath.Join(homeDir, "gopath"),
-	}
-	return env
-}
-
-// shellBuildRemoteEnv builds a minimal environment for the local `remote` CLI
-// client without passing LLM API keys, cloud tokens, or unrelated user env vars.
 func shellBuildRemoteEnv() []string {
-	env := []string{
-		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-		"TERM=dumb",
-	}
-	if home := os.Getenv("HOME"); home != "" {
-		env = append(env, "HOME="+home)
-	}
-	if user := os.Getenv("USER"); user != "" {
-		env = append(env, "USER="+user)
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "DEEPSEEK_API_KEY=") || strings.HasPrefix(kv, "OPENCODE_API_KEY=") {
+			continue
+		}
+		env = append(env, kv)
 	}
 	return env
 }
@@ -751,8 +117,6 @@ func shellEffectiveTimeout(ctx context.Context) time.Duration {
 
 // shellBuildRemoteCommand builds the installed `remote exec <host> <command> <timeout>`
 // inventory CLI invocation for a single allowlisted machine.
-// NOTE: Remote execution provides exclusive host leasing only; it provides NO
-// remote filesystem sandbox, READONLY enforcement, or remote network isolation.
 func shellBuildRemoteCommand(host, remotePath, command string, timeout time.Duration) (*exec.Cmd, error) {
 	if err := leaseValidateHostSyntax(host); err != nil {
 		return nil, err
@@ -908,9 +272,10 @@ func (e *Engine) recoverShellJobs() error {
 
 // shell validates the agent, active task, project/workspace/host bindings, and
 // resource leases, revalidates bindings after lease acquisition, and executes:
-//   - Local commands under Linux Landlock (read+write) and Seccomp-BPF confinement.
+//   - Local commands directly via `bash -c` in the agent's workspace (unrestricted,
+//     matching Classic Euler, with process-group cleanup and bounded output).
 //   - Remote commands via the installed `remote exec` inventory CLI under exclusive
-//     host leasing (with NO claimed remote filesystem sandbox or network isolation).
+//     host leasing.
 func (e *Engine) shell(ctx context.Context, a Agent, command string) (string, error) {
 	if e == nil || e.store == nil {
 		return "", errors.New("ultra shell: engine store is nil")
@@ -1011,9 +376,6 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 		if err := leaseValidateHost(host, policy.Hosts); err != nil {
 			return shellValidatedTarget{}, err
 		}
-		if task.ReadOnly {
-			return shellValidatedTarget{}, fmt.Errorf("ultra shell: remote host %q does not provide safe READONLY confinement; refusing remote execution", host)
-		}
 		if rawPath == "" {
 			return shellValidatedTarget{}, errors.New("ultra shell: remote workspace path is required")
 		}
@@ -1030,14 +392,13 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 		return shellValidatedTarget{
 			agentID:  agentID,
 			taskID:   task.ID,
-			readOnly: false,
+			readOnly: task.ReadOnly,
 			host:     host,
 			workDir:  cleanRemote,
 		}, nil
 	}
 
-	// Local execution: resolve authoritative project root and prevent canonical
-	// symlink escapes from the active/bound project.
+	// Local execution: resolve authoritative project root and verify bound workdir.
 	var agRoot, taskRoot string
 	if p := strings.TrimSpace(ag.Project); p != "" {
 		var err error
@@ -1085,11 +446,6 @@ func shellValidateContext(store *Store, policy Policy, a Agent, command string) 
 	}
 	if projectRoot != "" && !leasePathWithin(projectRoot, canonPath) {
 		return shellValidatedTarget{}, fmt.Errorf("ultra shell: workspace path %q resolves to %q outside active project root %q", rawPath, canonPath, projectRoot)
-	}
-
-	// Fail closed before acquiring leases if kernel sandbox isolation is unavailable.
-	if err := shellSandboxProbeFn(); err != nil {
-		return shellValidatedTarget{}, fmt.Errorf("ultra shell: safe local isolation unavailable: %w", err)
 	}
 
 	return shellValidatedTarget{
@@ -1184,242 +540,16 @@ func shellExecute(ctx context.Context, store *Store, policy Policy, a Agent, com
 	return shellRunLocal(ctx, lease, freshTarget, command)
 }
 
-func shellCollectSkillReadPaths(workDir, projectRoot string) []string {
-	homeRaw, _ := os.UserHomeDir()
-	var homeCanon, eulerCanon string
-	if homeRaw != "" {
-		if cp, err := leaseCanonicalPath(homeRaw); err == nil {
-			homeCanon = cp
-			if ep, err := leaseCanonicalPath(filepath.Join(homeRaw, ".euler")); err == nil {
-				eulerCanon = ep
-			}
-		}
-	}
-
-	isUnsafeRoot := func(canon string) bool {
-		switch canon {
-		case "/", "/etc", "/root", "/home", "/tmp", "/var", "/proc", "/sys":
-			return true
-		}
-		if homeCanon != "" && canon == homeCanon {
-			return true
-		}
-		if eulerCanon != "" && canon == eulerCanon {
-			return true
-		}
-		return false
-	}
-
-	// Build canonical trusted skill root directories (global skills dirs and
-	// ancestor project .euler/skills dirs within projectRoot).
-	var trustedSkillRoots []string
-	addTrustedRoot := func(raw string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || !filepath.IsAbs(raw) {
-			return
-		}
-		resolved, err := filepath.EvalSymlinks(raw)
-		if err != nil {
-			return
-		}
-		canon := filepath.Clean(resolved)
-		if isUnsafeRoot(canon) {
-			return
-		}
-		fi, err := os.Stat(canon)
-		if err != nil || !fi.IsDir() {
-			return
-		}
-		trustedSkillRoots = append(trustedSkillRoots, canon)
-	}
-
-	for _, root := range skills.DefaultRoots("", homeRaw, os.Getenv("EULER_SKILLS_DIR"), ultraImportSkillsEnabled()) {
-		addTrustedRoot(root.Path)
-	}
-	if projectRoot != "" {
-		addTrustedRoot(filepath.Join(projectRoot, ".euler", "skills"))
-	}
-
-	isWithinTrustedRoot := func(canon string) bool {
-		for _, root := range trustedSkillRoots {
-			if leasePathWithin(root, canon) {
-				return true
-			}
-		}
-		if projectRoot != "" && leasePathWithin(projectRoot, canon) {
-			return true
-		}
-		return false
-	}
-
-	seen := make(map[string]struct{})
-	var out []string
-
-	addCandidate := func(raw string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || !filepath.IsAbs(raw) {
-			return
-		}
-		resolved, err := filepath.EvalSymlinks(raw)
-		if err != nil {
-			return
-		}
-		canon := filepath.Clean(resolved)
-		if isUnsafeRoot(canon) {
-			return
-		}
-		// Never follow a symlink out of trusted skill roots / project root into
-		// arbitrary host files (e.g. ~/.euler/auth.json or ~/.bashrc).
-		if !isWithinTrustedRoot(canon) {
-			return
-		}
-		if workDir != "" && leasePathWithin(workDir, canon) {
-			return
-		}
-		if _, dup := seen[canon]; dup {
-			return
-		}
-		seen[canon] = struct{}{}
-		out = append(out, canon)
-	}
-
-	for _, root := range trustedSkillRoots {
-		addCandidate(root)
-	}
-	for _, sk := range shellDiscoverSkillsFn(workDir) {
-		addCandidate(sk.BaseDir)
-		addCandidate(sk.FilePath)
-	}
-
-	sort.Strings(out)
-	return out
-}
-
-func shellCollectToolchainPaths(bashPath string) []string {
-	homeRaw, _ := os.UserHomeDir()
-	var homeCanon string
-	if homeRaw != "" {
-		if cp, err := leaseCanonicalPath(homeRaw); err == nil {
-			homeCanon = cp
-		}
-	}
-
-	seen := make(map[string]struct{})
-	var out []string
-
-	addDir := func(raw string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || !filepath.IsAbs(raw) {
-			return
-		}
-		resolved, err := filepath.EvalSymlinks(raw)
-		if err != nil {
-			return
-		}
-		canon := filepath.Clean(resolved)
-		if canon == "/" || leasePathWithin("/usr", canon) || leasePathWithin("/bin", canon) {
-			return
-		}
-		// Never expose user home directories as toolchain paths.
-		if leasePathWithin("/root", canon) || leasePathWithin("/home", canon) {
-			return
-		}
-		if homeCanon != "" && leasePathWithin(homeCanon, canon) {
-			return
-		}
-		if _, dup := seen[canon]; dup {
-			return
-		}
-		seen[canon] = struct{}{}
-		out = append(out, canon)
-	}
-
-	if goroot := runtime.GOROOT(); goroot != "" {
-		addDir(goroot)
-	}
-	if bashPath != "" {
-		addDir(filepath.Dir(bashPath))
-	}
-	sort.Strings(out)
-	return out
-}
-
 func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidatedTarget, command string) (string, error) {
 	bashPath, err := exec.LookPath("bash")
 	if err != nil {
 		_ = lease.release()
 		return "", fmt.Errorf("ultra shell: bash not found: %w", err)
 	}
-	if resolvedBash, err := filepath.EvalSymlinks(bashPath); err == nil {
-		bashPath = filepath.Clean(resolvedBash)
-	}
-	exePath, err := os.Executable()
-	if err != nil {
-		_ = lease.release()
-		return "", fmt.Errorf("ultra shell: resolve helper executable: %w", err)
-	}
 
-	// Create a private per-command scratch directory (0700 in RW, 0500 read-only in READONLY).
-	scratchDir, err := os.MkdirTemp("", "euler-ultra-tmp-*")
-	if err != nil {
-		_ = lease.release()
-		return "", fmt.Errorf("ultra shell: create scratch dir: %w", err)
-	}
-	if canonScratch, err := leaseCanonicalPath(scratchDir); err == nil {
-		scratchDir = canonScratch
-	}
-	if target.readOnly {
-		if err := os.Chmod(scratchDir, 0o500); err != nil {
-			_ = os.RemoveAll(scratchDir)
-			_ = lease.release()
-			return "", fmt.Errorf("ultra shell: lock readonly scratch dir: %w", err)
-		}
-	} else {
-		if err := os.Chmod(scratchDir, 0o700); err != nil {
-			_ = os.RemoveAll(scratchDir)
-			_ = lease.release()
-			return "", fmt.Errorf("ultra shell: chmod scratch dir: %w", err)
-		}
-	}
-	defer func() {
-		_ = os.Chmod(scratchDir, 0o700)
-		_ = os.RemoveAll(scratchDir)
-	}()
-
-	cfg := sandboxConfig{
-		BashPath:       bashPath,
-		WorkDir:        target.workDir,
-		ScratchDir:     scratchDir,
-		ReadOnlyPaths:  shellCollectSkillReadPaths(target.workDir, target.projectRoot),
-		ToolchainPaths: shellCollectToolchainPaths(bashPath),
-		Command:        command,
-		Env:            shellBuildLocalEnv(target.workDir, scratchDir, target.readOnly),
-		ReadOnly:       target.readOnly,
-	}
-	cfgBytes, err := json.Marshal(cfg)
-	if err != nil {
-		_ = lease.release()
-		return "", fmt.Errorf("ultra shell: marshal sandbox config: %w", err)
-	}
-
-	cfgRead, cfgWrite, err := os.Pipe()
-	if err != nil {
-		_ = lease.release()
-		return "", fmt.Errorf("ultra shell: create config pipe: %w", err)
-	}
-	errRead, errWrite, err := os.Pipe()
-	if err != nil {
-		_ = cfgRead.Close()
-		_ = cfgWrite.Close()
-		_ = lease.release()
-		return "", fmt.Errorf("ultra shell: create error pipe: %w", err)
-	}
-
-	cmd := exec.Command(exePath)
+	cmd := exec.Command(bashPath, "-c", command)
 	cmd.Dir = target.workDir
-	// Pass ONLY the re-exec marker to the Go trampoline; bash gets cfg.Env via unix.Exec.
-	cmd.Env = []string{sandboxHelperEnv + "=1"}
-	cmd.ExtraFiles = []*os.File{cfgRead, errWrite}
+	cmd.Env = os.Environ()
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 
 	outBuf := &shellLimitedBuffer{limit: shellMaxOutputBytes}
@@ -1427,49 +557,21 @@ func shellRunLocal(ctx context.Context, lease *leaseHandle, target shellValidate
 	cmd.Stderr = outBuf
 
 	if err := lease.markLaunching(); err != nil {
-		_ = cfgRead.Close()
-		_ = cfgWrite.Close()
-		_ = errRead.Close()
-		_ = errWrite.Close()
 		_ = lease.release()
 		return "", err
 	}
-
 	if err := cmd.Start(); err != nil {
-		_ = cfgRead.Close()
-		_ = cfgWrite.Close()
-		_ = errRead.Close()
-		_ = errWrite.Close()
 		_ = lease.release()
-		return "", fmt.Errorf("ultra shell: start sandboxed child: %w", err)
+		return "", fmt.Errorf("ultra shell: start bash: %w", err)
 	}
 
-	// Close child ends in parent so pipes reach EOF cleanly.
-	_ = cfgRead.Close()
-	_ = errWrite.Close()
-
-	// Feed config payload asynchronously so large commands never deadlock on pipe capacity.
-	go func() {
-		_, _ = cfgWrite.Write(cfgBytes)
-		_ = cfgWrite.Close()
-	}()
-
-	// Drain sandbox error pipe in parallel so it never blocks child exit.
-	sandboxErrCh := make(chan string, 1)
-	go func() {
-		data, _ := io.ReadAll(io.LimitReader(errRead, sandboxErrMaxSize))
-		_ = errRead.Close()
-		sandboxErrCh <- strings.TrimSpace(string(data))
-	}()
-
-	return shellWaitAndRelinquishLocal(ctx, cmd, lease, outBuf, sandboxErrCh)
+	return shellWaitAndRelinquishLocal(ctx, cmd, lease, outBuf)
 }
 
 // shellRunRemote executes a command on a single allowlisted remote host via the
 // installed `remote exec` inventory CLI while holding an exclusive host lease.
-// Remote execution provides NO remote filesystem sandbox or remote network
-// isolation guarantees; interrupted or uncertain remote jobs retain their host
-// lease in "recovery" status rather than silently releasing or reassigning it.
+// Interrupted or uncertain remote jobs retain their host lease in "recovery"
+// status rather than silently releasing or reassigning it.
 func shellRunRemote(ctx context.Context, lease *leaseHandle, target shellValidatedTarget, command string) (string, error) {
 	remoteTimeout := shellEffectiveTimeout(ctx)
 	cmd, err := shellRemoteCmdFn(target.host, target.workDir, command, remoteTimeout)
@@ -1639,7 +741,6 @@ func shellWaitAndRelinquishLocal(
 	cmd *exec.Cmd,
 	lease *leaseHandle,
 	outBuf *shellLimitedBuffer,
-	sandboxErrCh <-chan string,
 ) (string, error) {
 	pid := cmd.Process.Pid
 	if err := lease.markRunning(pid); err != nil {
@@ -1680,17 +781,8 @@ func shellWaitAndRelinquishLocal(
 	}
 
 	// Sweep any lingering backgrounded grandchildren in the child process group
-	// before relinquishing the lease so no stray process can mutate the workspace.
+	// before relinquishing the lease.
 	pgDead := leaseTerminateProcessGroup(pid, shellKillGrace, shellReapGrace)
-
-	var sandboxErr string
-	if sandboxErrCh != nil {
-		select {
-		case sandboxErr = <-sandboxErrCh:
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-
 	if !pgDead {
 		reason := fmt.Sprintf("child process group %d did not terminate cleanly; lease retained in recovery", pid)
 		_ = lease.markRecovery(reason)
@@ -1699,10 +791,6 @@ func shellWaitAndRelinquishLocal(
 
 	if err := lease.release(); err != nil {
 		return "", fmt.Errorf("ultra shell: release lease: %w", err)
-	}
-
-	if sandboxErr != "" {
-		return "", fmt.Errorf("ultra shell: sandbox failed: %s", sandboxErr)
 	}
 
 	output, truncated := outBuf.snapshot()
