@@ -12,6 +12,59 @@ Euler runs on a custom inline differential terminal UI (`internal/termui`) with 
  ████████  ▀██████▀  ████████  ████████  ██    ██
 ```
 
+## Euler Ultra — experimental, Linux
+
+`euler ultra` starts or reattaches to a local multi-agent runtime. The normal `euler` and `euler -p` commands still run classic Euler. See [the architecture](ARCHITECTURE.md) and [the test checklist](doc/ultra-testing.md).
+
+```bash
+go build -o euler .
+# Authenticate using classic Euler's /login opencode-go or OPENCODE_API_KEY.
+# For a first test, use a disposable checkout, not your home directory.
+bin="$PWD/euler"
+mkdir -p /tmp/euler-demo-repo
+cd /tmp/euler-demo-repo
+"$bin" ultra
+```
+
+Try: **“READONLY: Have Senior Mark delegate to Sam to inspect this directory. Report back with what you find.”** Ask another question while it's running. Use `/agent-view` or Shift+Tab, arrows and Enter to attach to Sam. Input is addressed to the visible agent, including mid-run steering. Use `/agent-view leader` to return. `/quit` detaches; it does **not** stop the daemon.
+
+| In the TUI | Purpose |
+|---|---|
+| `/agents`, `/leases` | Inspect the team and resource ownership. |
+| `/questions`, `/answer <id> <choice-number or text>` | Resolve a pending question without changing focus. |
+| `/project [name or absolute path]` | Inspect or change the default target for future tasks. |
+| `/pause`, `/resume`, `/cancel` | Control the attached agent, or pass another agent's ID. |
+| `/help` | List Ultra commands. Classic settings and view pickers are separate. |
+
+From another terminal, use `euler ultra status`, `euler ultra status --json`, `euler ultra -p '...'`, `euler ultra agent <id> '...'`, or `euler ultra answer <id> '...'`. Unlike classic `-p`, Ultra **enqueues** input and returns immediately. `status --json` includes conversations and task evidence: treat it as private. `euler ultra stop` shuts down the daemon; `euler ultra restart` restarts it. `euler ultra --help` lists flags and additional commands.
+
+### Policy and boundaries
+
+Default data directory: `~/.euler/ultra` (override with `EULER_ULTRA_DIR`). This is a single local runtime per data directory. First start uses the current working directory; **reattaching from another directory does not switch the project**. Check `/project` before giving write instructions. Keep the data directory outside agent workspaces. Do not share a data directory between users.
+
+The optional `policies.json` lives inside that directory. No configuration is needed to try the default OpenCode Go profile:
+
+```json
+{
+  "models": {
+    "leader": "opencode-go/deepseek-v4.1-flash",
+    "senior": "opencode-go/deepseek-v4.1-flash",
+    "junior": "opencode-go/deepseek-v4.1-flash",
+    "router": "opencode-go/deepseek-v4.1-flash",
+    "compaction": "opencode-go/deepseek-v4.1-flash"
+  },
+  "effort": "high",
+  "max_sessions": 32,
+  "compact_tokens": 128000,
+  "projects": {},
+  "hosts": []
+}
+```
+
+Use `--leader`, `--senior`, `--junior` and `--effort` on startup; restart to apply new values. `compact_tokens` triggers compaction, not an output target. `projects` maps names to absolute paths. Leave `hosts` empty until you've reviewed remote execution. Never put credentials in policy, prompts, commands or source files. Data is local, **not encrypted**. Prompts, retrieved context and tool results can be sent to the model provider.
+
+Ultra is autonomous by default. Use `READONLY:` at the start of a request or `--readonly` in the CLI when investigating. The local shell uses Linux Landlock, syscall filtering, limited environment and bounded command output. It is not a general sandbox for hostile code. Local networking, build caches and installed tools may differ from your normal shell. Leases coordinate agents in this runtime only, not classic Euler, Newton, external programs or other daemons. Do not run another writer against the same checkout. Inspect interrupted jobs before resuming them.
+
 ## Features
 
 - **Custom Inline TUI (`internal/termui`)** — No alt-screen, no mouse capture: native click-and-drag text selection and mouse-wheel scrolling work out of the box, with `CSI 2026` synchronized differential rendering and atomic `[pasted N lines]` chips for large pastes.
