@@ -326,3 +326,5 @@ EULER_LIVE_TEST=1 go test -v ./internal/agent -run TestLiveDeepSeekEndToEnd
 ## Euler Ultra (opt-in)
 
 `internal/ultra` is the separate multi-agent runtime. See `ARCHITECTURE.md` and decision 027. Preserve default Euler TUI, headless, provider and session behavior. Do not commit local policy, runtime databases, user transcripts, test credentials or model output. Ultra data belongs in a private per-user directory, never the repository.
+
+Ultra TUI: `internal/ultra/tui*.go` implements `termui.Program`. `/agent-view` toggles interactive selection of the status tree under the input. Arrow keys navigate; Enter attaches and targets input; Esc dismisses. Select Leader to return. `/questions` and `/answer` handle pending decisions without changing agent focus. Test with isolated `EULER_ULTRA_DIR` and scratch workspaces.

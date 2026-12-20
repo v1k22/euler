@@ -435,3 +435,11 @@ This document records numbered architectural and technical design decisions for 
 - **Decision:** Use `euler ultra`, separate agent contexts and one local runtime. Use bbolt for transactional, single-writer state in a private directory, not concurrently mutated shared JSONL. Default to the OpenCode Go catalog ID `opencode-go/deepseek-v4.1-flash` at high effort for this test cycle. Keep the Leader out of the shell and the database authoritative for ownership and waits.
 - **Rationale:** Existing users keep their flags and state. Disjoint tasks can run simultaneously without two writers updating one session. An offline planner can verify the runtime without model credentials.
 - **Revisit if:** multiple daemon hosts need to share state, per-turn database costs grow large, or Classic and Ultra need interoperable histories.
+
+## Decision 028: Switch transcripts, not runtimes
+
+- **Context:** Developers need to observe and steer one agent without interrupting other assignments.
+- **Options:** A separate dashboard per agent, or an inline selector under Euler's existing prompt.
+- **Decision:** An Ultra-only `termui.Program` with a passive tree, `/agent-view` picker, addressed input and independent drafts. Switching attachment is client-side.
+- **Rationale:** Preserve the familiar terminal and native input behavior while keeping the Leader available. Agent messages should never go to whichever session happens to be focused when a response arrives.
+- **Revisit if:** large trees, scrollback replay or terminal bandwidth justify an incremental event stream or alternative client.
