@@ -1,0 +1,436 @@
+package ultra
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"euler/internal/agent"
+	"euler/internal/llm"
+	"euler/internal/settings"
+	"euler/internal/termui"
+	"euler/internal/theme"
+)
+
+func tuiLoadUserSettings() (*settings.Store, settings.Settings) {
+	stStore, err := settings.NewStore("")
+	if err != nil {
+		return nil, settings.Default()
+	}
+	cur, err := stStore.Load()
+	if err != nil {
+		return stStore, settings.Default()
+	}
+	return stStore, cur
+}
+
+func tuiLoadActiveTheme(themeName string) theme.Theme {
+	dir, err := theme.DefaultDir()
+	if err == nil {
+		_ = theme.EnsureBuiltinFiles(dir)
+		if loaded, lerr := theme.Load(dir, themeName); lerr == nil {
+			return theme.MergeWithDefault(loaded)
+		}
+	}
+	return theme.DefaultTheme()
+}
+
+func tuiNormalizeUltraViewMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "expanded", "full":
+		return "expanded"
+	case "minimalistic", "minimal", "min":
+		return "minimalistic"
+	case "default", "compact", "enhanced":
+		return "default"
+	default:
+		return "default"
+	}
+}
+
+func tuiFormatFooterModel(modelName string) string {
+	m := strings.TrimSpace(modelName)
+	if m == "" {
+		m = DefaultModel
+	}
+	prov, slug := llm.SplitModelRef(m)
+	if slug == "" {
+		return m
+	}
+	return prov + "/" + slug
+}
+
+func tuiIsHighCostEffort(level string) bool {
+	l := strings.ToLower(strings.TrimSpace(level))
+	return l == "xhigh" || l == "max"
+}
+
+func (m *ultraTUI) totalCostUSD() float64 {
+	var total float64
+	for _, a := range m.snap.Agents {
+		if a.CostUSD > 0 {
+			total += a.CostUSD
+		}
+	}
+	return total
+}
+
+func (m *ultraTUI) applyTheme(t theme.Theme, ctx *termui.Context) {
+	m.styles = newTUIStylesFromTheme(t)
+	m.md = newTUIMarkdown(m.styles.theme)
+	m.refreshInputStyles()
+	if ctx != nil {
+		m.resetAndRenderActive(ctx)
+	}
+}
+
+func (m *ultraTUI) refreshInputStyles() {
+	applyTo := func(ti *termui.TextInput) {
+		ti.PromptStyle = m.styles.userPrefix
+		ti.TextStyle = m.styles.userText
+		ti.PasteStyle = m.styles.headerMeta
+		ti.PlaceholderStyle = m.styles.placeholder
+		ti.CursorStyle = m.styles.userPrefix
+	}
+	applyTo(&m.input)
+	for id, draft := range m.drafts {
+		applyTo(&draft)
+		m.drafts[id] = draft
+	}
+}
+
+func (m *ultraTUI) handleViewsCommand(rest string, ctx *termui.Context) {
+	if strings.TrimSpace(rest) == "" {
+		if ctx != nil {
+			ctx.Commit(m.renderNotice(fmt.Sprintf("Current view: %s (options: minimalistic, default, expanded — usage: /views <mode>)", m.viewMode)) + "\n")
+		}
+		return
+	}
+	lower := strings.ToLower(strings.TrimSpace(rest))
+	switch lower {
+	case "minimalistic", "minimal", "min", "default", "compact", "expanded", "full":
+	default:
+		if ctx != nil {
+			ctx.Commit(m.renderError(fmt.Sprintf("unknown view %q (valid: minimalistic, default, expanded)", rest)) + "\n")
+		}
+		return
+	}
+	mode := tuiNormalizeUltraViewMode(lower)
+	m.viewMode = mode
+	if m.settingsStore != nil {
+		m.userSettings.ViewMode = mode
+		_ = m.settingsStore.Save(m.userSettings)
+	}
+	if ctx != nil {
+		m.resetAndRenderActive(ctx)
+		ctx.Commit(m.renderNotice("Switched view to "+mode) + "\n")
+	}
+}
+
+func (m *ultraTUI) handleThemeCommand(rest string, ctx *termui.Context) {
+	dir, _ := theme.DefaultDir()
+	if dir != "" {
+		_ = theme.EnsureBuiltinFiles(dir)
+	}
+	target := strings.TrimSpace(rest)
+	if target == "" {
+		infos := theme.List(dir)
+		var lines []string
+		lines = append(lines, m.styles.headerTitle.Render("Themes")+m.styles.headerMeta.Render(" · active: "+m.styles.theme.Name))
+		for _, info := range infos {
+			mark := "  "
+			if strings.EqualFold(info.Name, m.styles.theme.Name) {
+				mark = "● "
+			}
+			lines = append(lines, fmt.Sprintf("%s%-18s [%s] %s", mark, info.Name, theme.NormalizeMode(info.Theme.Mode), info.Description))
+		}
+		lines = append(lines, m.styles.headerMeta.Render("Switch with /theme <name>"))
+		if ctx != nil {
+			ctx.Commit(tuiIndentBlock(strings.Join(lines, "\n")) + "\n")
+		}
+		return
+	}
+	loaded, err := theme.Load(dir, target)
+	if err != nil {
+		if ctx != nil {
+			ctx.Commit(m.renderError(fmt.Sprintf("load theme %q: %v", target, err)) + "\n")
+		}
+		return
+	}
+	if m.settingsStore != nil {
+		m.userSettings.Theme = loaded.Name
+		_ = m.settingsStore.Save(m.userSettings)
+	}
+	m.applyTheme(loaded, ctx)
+	if ctx != nil {
+		ctx.Commit(m.renderNotice("Switched theme to "+loaded.Name) + "\n")
+	}
+}
+
+func (m *ultraTUI) handleModelCommand(rest string, ctx *termui.Context) {
+	fields := strings.Fields(rest)
+	ag := m.activeAgentInfo(m.activeAgent)
+	if len(fields) == 0 {
+		if ctx != nil {
+			ctx.Commit(m.renderModelsReport(ag) + "\n")
+		}
+		return
+	}
+	modelID := fields[0]
+	effort := ""
+	if len(fields) >= 2 {
+		effort = strings.ToLower(strings.TrimSpace(fields[1]))
+	} else if idx := strings.LastIndexByte(modelID, ':'); idx > 0 {
+		cand := strings.ToLower(strings.TrimSpace(modelID[idx+1:]))
+		if _, ok := policyValidEfforts[cand]; ok {
+			effort = cand
+			modelID = modelID[:idx]
+		}
+	}
+	label := fmt.Sprintf("Switched %s model to %s", tuiAgentLabel(ag), modelID)
+	if effort != "" {
+		label += " (thinking: " + effort + ")"
+	}
+	m.dispatchAction(Request{
+		Op:      "model",
+		AgentID: m.activeAgent,
+		Text:    modelID,
+		Name:    effort,
+	}, label, ctx)
+}
+
+func (m *ultraTUI) handleEffortCommand(rest string, ctx *termui.Context) {
+	ag := m.activeAgentInfo(m.activeAgent)
+	curEffort := ag.Effort
+	if curEffort == "" {
+		curEffort = policyDefaultEffort
+	}
+	level := strings.ToLower(strings.TrimSpace(rest))
+	if level == "" {
+		if ctx != nil {
+			ctx.Commit(m.renderNotice(fmt.Sprintf("%s thinking effort: %s (valid: off, low, medium, high, xhigh, max — usage: /effort <level>)", tuiAgentLabel(ag), curEffort)) + "\n")
+		}
+		return
+	}
+	if level == "none" {
+		level = "off"
+	}
+	if _, ok := policyValidEfforts[level]; !ok {
+		if ctx != nil {
+			ctx.Commit(m.renderError(fmt.Sprintf("unknown effort %q (valid: off, low, medium, high, xhigh, max)", rest)) + "\n")
+		}
+		return
+	}
+	m.dispatchAction(Request{
+		Op:      "effort",
+		AgentID: m.activeAgent,
+		Text:    level,
+	}, fmt.Sprintf("Switched %s thinking effort to %s", tuiAgentLabel(ag), level), ctx)
+}
+
+func (m *ultraTUI) renderModelsReport(ag Agent) string {
+	var models []llm.ModelInfo
+	if catPath, err := llm.DefaultCatalogPath(); err == nil {
+		if cat, err := llm.LoadCatalog(catPath); err == nil {
+			models = append(models, cat.Models...)
+		}
+	}
+	if provPath, err := llm.DefaultProvidersPath(); err == nil {
+		if cfg, err := llm.LoadCustomProviders(provPath); err == nil && len(cfg.Providers) > 0 {
+			tmpClient := llm.NewClient("", "", DefaultModel, "high")
+			reg := tmpClient.RegisterCustomProviders(cfg)
+			models = llm.MergeCustomModels(models, reg, nil)
+		}
+	}
+	if len(models) == 0 {
+		models = append(llm.DefaultModels(), llm.DefaultOpenCodeGoModels()...)
+	}
+	models = llm.SortModelsForDisplay(models)
+
+	activeModel := ag.Model
+	if activeModel == "" {
+		activeModel = DefaultModel
+	}
+	activeNorm := llm.NormalizeModelID(activeModel)
+	activeEffort := ag.Effort
+	if activeEffort == "" {
+		activeEffort = policyDefaultEffort
+	}
+
+	var lines []string
+	lines = append(lines, m.styles.headerTitle.Render("Models")+m.styles.headerMeta.Render(fmt.Sprintf(" · %s active: %s:%s", tuiAgentLabel(ag), tuiFormatFooterModel(activeModel), activeEffort)))
+	maxShow := 20
+	for i, info := range models {
+		if i >= maxShow {
+			lines = append(lines, m.styles.headerMeta.Render(fmt.Sprintf("  ... +%d more (run `euler --list-models` for full list)", len(models)-maxShow)))
+			break
+		}
+		mark := "  "
+		if llm.NormalizeModelID(info.ID) == activeNorm {
+			mark = "● "
+		}
+		meta := ""
+		if info.ContextWindow > 0 {
+			meta = "  " + settings.FormatTokensCompact(info.ContextWindow)
+		}
+		lines = append(lines, fmt.Sprintf("%s%s%s", mark, tuiFormatFooterModel(info.ID), m.styles.headerMeta.Render(meta)))
+	}
+	lines = append(lines, m.styles.headerMeta.Render("Switch attached agent: /model <provider/model> [effort]"))
+	return tuiIndentBlock(strings.Join(lines, "\n"))
+}
+
+func (m *ultraTUI) renderContextReport(ag Agent) string {
+	cw := m.contentWidth()
+	ctxWindow := ag.ContextWindow
+	if ctxWindow <= 0 {
+		ctxWindow = agent.DefaultContextWindow
+	}
+	used := ag.ContextTokens
+	exact := used > 0
+	if !exact {
+		// Estimate from transcript chars if no LLM usage has been recorded yet.
+		chars := 0
+		for _, ln := range ag.Transcript {
+			chars += len(ln.Text) + 16
+		}
+		used = (chars + 3) / 4
+	}
+	free := ctxWindow - used
+	if free < 0 {
+		free = 0
+	}
+	pct := 0.0
+	if ctxWindow > 0 {
+		pct = float64(used) * 100.0 / float64(ctxWindow)
+		if pct > 100 {
+			pct = 100
+		}
+	}
+
+	barColor := m.styles.okBadge
+	pctStyle := m.styles.headerTitle
+	switch {
+	case pct >= 80:
+		barColor = m.styles.failBadge
+		pctStyle = m.styles.failBadge
+	case pct >= 60:
+		barColor = m.styles.warnBadge
+		pctStyle = m.styles.warnBadge
+	}
+
+	const barWidth = 30
+	filled := int(math.Round(pct / 100.0 * float64(barWidth)))
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > barWidth {
+		filled = barWidth
+	}
+	if used > 0 && filled == 0 {
+		filled = 1
+	}
+
+	bar := barColor.Render(strings.Repeat("█", filled)) +
+		m.styles.headerMeta.Render(strings.Repeat("░", barWidth-filled))
+
+	usedPrefix := ""
+	if !exact {
+		usedPrefix = "~"
+	}
+	usageDetail := fmt.Sprintf("(%s%s / %s · %s free)",
+		usedPrefix,
+		settings.FormatTokensCompact(used),
+		settings.FormatTokensCompact(ctxWindow),
+		settings.FormatTokensCompact(free),
+	)
+	if ag.LastPromptTokens > 0 {
+		hitPct := float64(ag.LastCacheHitTokens) * 100.0 / float64(ag.LastPromptTokens)
+		usageDetail += fmt.Sprintf(" · cache hit %.0f%%", hitPct)
+	}
+	fleetCost := m.totalCostUSD()
+	if fleetCost > ag.CostUSD+0.0005 {
+		usageDetail += fmt.Sprintf(" · %s (total %s)", llm.FormatCost(ag.CostUSD), llm.FormatCost(fleetCost))
+	} else {
+		usageDetail += " · " + llm.FormatCost(ag.CostUSD)
+	}
+
+	effort := ag.Effort
+	if effort == "" {
+		effort = policyDefaultEffort
+	}
+	header := m.styles.headerTitle.Render("Context") +
+		m.styles.headerMeta.Render(fmt.Sprintf(" · %s · %s:%s", tuiAgentLabel(ag), tuiFormatFooterModel(ag.Model), effort))
+	meterLine := bar + "  " + pctStyle.Render(fmt.Sprintf("%.1f%%", pct)) + "  " + m.styles.answerBody.Render(usageDetail)
+
+	var detailParts []string
+	detailParts = append(detailParts, fmt.Sprintf("role %s", instrOrDefault(ag.Role, Leader)))
+	detailParts = append(detailParts, fmt.Sprintf("status %s", tuiDefaultStatus(ag.Status)))
+	detailParts = append(detailParts, fmt.Sprintf("%d transcript entries", len(ag.Transcript)))
+	if proj := tuiShortProject(m.effectiveProject(ag)); proj != "" {
+		detailParts = append(detailParts, "project "+proj)
+	}
+	if ag.Host != "" {
+		detailParts = append(detailParts, "host "+ag.Host)
+	}
+	detailLine := m.styles.headerMeta.Width(cw).Render("Agent: " + strings.Join(detailParts, " · "))
+
+	return tuiIndentBlock(strings.Join([]string{header, meterLine, detailLine}, "\n"))
+}
+
+// commitTranscriptSlice renders lines according to the active viewMode:
+//   - "expanded": full tool outputs and peer bodies
+//   - "default": compact 1-line tool/status/peer headers + full Markdown answers
+//   - "minimalistic": collapses contiguous inner-chain (status/tool/peer) runs into a single summary line
+func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Context) {
+	if ctx == nil || len(lines) == 0 {
+		return
+	}
+	if m.viewMode != "minimalistic" {
+		for _, ln := range lines {
+			m.commitTranscriptLine(ag, ln, ctx)
+		}
+		return
+	}
+
+	var statusCount, toolCount, peerCount int
+	flushRun := func() {
+		if statusCount == 0 && toolCount == 0 && peerCount == 0 {
+			return
+		}
+		var parts []string
+		if toolCount == 1 {
+			parts = append(parts, "1 tool call")
+		} else if toolCount > 1 {
+			parts = append(parts, fmt.Sprintf("%d tool calls", toolCount))
+		}
+		if peerCount == 1 {
+			parts = append(parts, "1 peer msg")
+		} else if peerCount > 1 {
+			parts = append(parts, fmt.Sprintf("%d peer msgs", peerCount))
+		}
+		if statusCount == 1 {
+			parts = append(parts, "1 update")
+		} else if statusCount > 1 {
+			parts = append(parts, fmt.Sprintf("%d updates", statusCount))
+		}
+		summary := tuiIndentBlock(m.styles.headerMeta.Render("▸ " + strings.Join(parts, ", ")))
+		ctx.Commit(summary + "\n")
+		m.lastLineKind = "status"
+		statusCount, toolCount, peerCount = 0, 0, 0
+	}
+
+	for _, ln := range lines {
+		switch ln.Kind {
+		case "status":
+			statusCount++
+		case "tool":
+			toolCount++
+		case "peer":
+			peerCount++
+		default:
+			flushRun()
+			m.commitTranscriptLine(ag, ln, ctx)
+		}
+	}
+	flushRun()
+}

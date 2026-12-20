@@ -75,6 +75,9 @@ func NewEngine(store *Store, policy Policy, planner Planner, cwd string) (*Engin
 		engineCancel:      cancel,
 		engineDefaultPath: canonCwd,
 	}
+	if aware, ok := planner.(plannerUsageAware); ok {
+		aware.SetUsageHook(e.engineRecordUsage)
+	}
 
 	ts := now()
 	if err := e.store.Update(func(st *State) error {
@@ -97,6 +100,7 @@ func NewEngine(store *Store, policy Policy, planner Planner, cwd string) (*Engin
 				Project: st.Project,
 				Path:    leaderPath,
 				Model:   e.engineModelForRole(Leader),
+				Effort:  e.policy.Effort,
 				Updated: ts,
 			}
 			return nil
@@ -125,6 +129,9 @@ func NewEngine(store *Store, policy Policy, planner Planner, cwd string) (*Engin
 		}
 		if leader.Model == "" {
 			leader.Model = e.engineModelForRole(Leader)
+		}
+		if leader.Effort == "" {
+			leader.Effort = e.policy.Effort
 		}
 		return nil
 	}); err != nil {
@@ -205,6 +212,10 @@ func (e *Engine) Handle(ctx context.Context, req Request) (Snapshot, error) {
 		return e.engineHandleGC()
 	case "reconcile":
 		return e.reconcile(req)
+	case "model":
+		return e.engineHandleModel(req)
+	case "effort":
+		return e.engineHandleEffort(req)
 	default:
 		return Snapshot{}, fmt.Errorf("ultra engine: unsupported op %q", req.Op)
 	}
@@ -1203,4 +1214,126 @@ func engineIsActiveStatus(status string) bool {
 
 func engineIsLeaderScratchTask(t *Task) bool {
 	return t != nil && t.Owner == Leader && t.ReadOnly
+}
+
+func (e *Engine) engineRecordUsage(agentID, _ string, u llm.Usage, costUSD float64, ctxWindow int, isMainChat bool) {
+	if e == nil || e.store == nil || e.engineIsClosed() {
+		return
+	}
+	id := strings.TrimSpace(agentID)
+	if id == "" {
+		id = Leader
+	}
+	_ = e.store.Update(func(st *State) error {
+		a := st.Agents[id]
+		if a == nil {
+			return nil
+		}
+		if costUSD > 0 {
+			a.CostUSD += costUSD
+		}
+		if isMainChat {
+			if u.TotalTokens > 0 {
+				a.ContextTokens = u.TotalTokens
+			} else if u.PromptTokens > 0 {
+				a.ContextTokens = u.PromptTokens + u.CompletionTokens
+			}
+			if u.PromptTokens > 0 {
+				a.LastPromptTokens = u.PromptTokens
+				a.LastCacheHitTokens = u.EffectiveCacheHitTokens()
+			}
+			if ctxWindow > 0 {
+				a.ContextWindow = ctxWindow
+			}
+		}
+		return nil
+	})
+}
+
+func (e *Engine) engineHandleModel(req Request) (Snapshot, error) {
+	targetID := strings.TrimSpace(req.AgentID)
+	if targetID == "" {
+		targetID = Leader
+	}
+	rawModel := strings.TrimSpace(req.Text)
+	if rawModel == "" {
+		return Snapshot{}, errors.New("ultra model: model ID is required")
+	}
+	rawEffort := strings.TrimSpace(req.Name)
+	if rawEffort != "" {
+		if _, ok := policyValidEfforts[strings.ToLower(rawEffort)]; !ok {
+			return Snapshot{}, fmt.Errorf("ultra model: invalid effort %q (valid: off, low, medium, high, xhigh, max)", rawEffort)
+		}
+		rawEffort = llm.NormalizeEffort(rawEffort)
+	}
+	normModel := llm.NormalizeModelID(rawModel)
+	ts := now()
+
+	if err := e.store.Update(func(st *State) error {
+		a := st.Agents[targetID]
+		if a == nil {
+			return fmt.Errorf("ultra model: agent %q not found", targetID)
+		}
+		a.Model = normModel
+		if rawEffort != "" {
+			a.Effort = rawEffort
+		}
+		if a.Effort == "" {
+			a.Effort = e.policy.Effort
+		}
+		a.Updated = ts
+		a.Transcript = append(a.Transcript, Line{
+			Kind: "status",
+			Text: fmt.Sprintf("Switched model to %s (thinking: %s)", normModel, a.Effort),
+			At:   ts,
+		})
+		return nil
+	}); err != nil {
+		return Snapshot{}, err
+	}
+	snap, err := e.store.Snapshot()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	e.live.splice(&snap)
+	return snap, nil
+}
+
+func (e *Engine) engineHandleEffort(req Request) (Snapshot, error) {
+	targetID := strings.TrimSpace(req.AgentID)
+	if targetID == "" {
+		targetID = Leader
+	}
+	rawEffort := strings.ToLower(strings.TrimSpace(req.Text))
+	if rawEffort == "none" {
+		rawEffort = "off"
+	}
+	if _, ok := policyValidEfforts[rawEffort]; !ok {
+		return Snapshot{}, fmt.Errorf("ultra effort: invalid effort %q (valid: off, low, medium, high, xhigh, max)", req.Text)
+	}
+	normEffort := llm.NormalizeEffort(rawEffort)
+	ts := now()
+
+	if err := e.store.Update(func(st *State) error {
+		a := st.Agents[targetID]
+		if a == nil {
+			return fmt.Errorf("ultra effort: agent %q not found", targetID)
+		}
+		a.Effort = normEffort
+		a.Updated = ts
+		a.Transcript = append(a.Transcript, Line{
+			Kind: "status",
+			Text: fmt.Sprintf("Switched thinking effort to %s", normEffort),
+			At:   ts,
+		})
+		return nil
+	}); err != nil {
+		return Snapshot{}, err
+	}
+	snap, err := e.store.Snapshot()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	e.live.splice(&snap)
+	return snap, nil
 }

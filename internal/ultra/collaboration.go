@@ -573,6 +573,7 @@ func collabDelegateLeader(ctx context.Context, e *Engine, a Agent, args collabDe
 				Role:    "senior",
 				Parent:  sender.ID,
 				Model:   collabModelForRole(e.policy, "senior"),
+				Effort:  e.policy.Effort,
 				Updated: ts,
 			}
 			st.Agents[senior.ID] = senior
@@ -808,6 +809,7 @@ func collabDelegateSenior(ctx context.Context, e *Engine, a Agent, args collabDe
 				Role:    "junior",
 				Parent:  sender.ID,
 				Model:   collabModelForRole(e.policy, "junior"),
+				Effort:  e.policy.Effort,
 				Updated: ts,
 			}
 			st.Agents[junior.ID] = junior

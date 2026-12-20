@@ -56,43 +56,55 @@ type Store struct {
 // its own bucket so snapshots skip histories and updates avoid rewriting
 // untouched histories.
 type storeAgentMeta struct {
-	ID         string     `json:"id"`
-	Name       string     `json:"name"`
-	Role       string     `json:"role"`
-	Parent     string     `json:"parent"`
-	TaskID     string     `json:"task_id"`
-	Status     string     `json:"status"`
-	Summary    string     `json:"summary"`
-	Project    string     `json:"project"`
-	Path       string     `json:"path"`
-	Branch     string     `json:"branch"`
-	Host       string     `json:"host"`
-	Model      string     `json:"model"`
-	Updated    int64      `json:"updated"`
-	Transcript []Line     `json:"transcript,omitempty"`
-	Inbox      []Envelope `json:"inbox,omitempty"`
-	Pending    *Envelope  `json:"pending,omitempty"`
+	ID                 string     `json:"id"`
+	Name               string     `json:"name"`
+	Role               string     `json:"role"`
+	Parent             string     `json:"parent"`
+	TaskID             string     `json:"task_id"`
+	Status             string     `json:"status"`
+	Summary            string     `json:"summary"`
+	Project            string     `json:"project"`
+	Path               string     `json:"path"`
+	Branch             string     `json:"branch"`
+	Host               string     `json:"host"`
+	Model              string     `json:"model"`
+	Effort             string     `json:"effort,omitempty"`
+	CostUSD            float64    `json:"cost_usd,omitempty"`
+	LastPromptTokens   int        `json:"last_prompt_tokens,omitempty"`
+	LastCacheHitTokens int        `json:"last_cache_hit_tokens,omitempty"`
+	ContextTokens      int        `json:"context_tokens,omitempty"`
+	ContextWindow      int        `json:"context_window,omitempty"`
+	Updated            int64      `json:"updated"`
+	Transcript         []Line     `json:"transcript,omitempty"`
+	Inbox              []Envelope `json:"inbox,omitempty"`
+	Pending            *Envelope  `json:"pending,omitempty"`
 }
 
 func (m storeAgentMeta) toAgent(history []llm.Message) *Agent {
 	return &Agent{
-		ID:         m.ID,
-		Name:       m.Name,
-		Role:       m.Role,
-		Parent:     m.Parent,
-		TaskID:     m.TaskID,
-		Status:     m.Status,
-		Summary:    m.Summary,
-		Project:    m.Project,
-		Path:       m.Path,
-		Branch:     m.Branch,
-		Host:       m.Host,
-		Model:      m.Model,
-		Updated:    m.Updated,
-		History:    history,
-		Transcript: m.Transcript,
-		Inbox:      m.Inbox,
-		Pending:    m.Pending,
+		ID:                 m.ID,
+		Name:               m.Name,
+		Role:               m.Role,
+		Parent:             m.Parent,
+		TaskID:             m.TaskID,
+		Status:             m.Status,
+		Summary:            m.Summary,
+		Project:            m.Project,
+		Path:               m.Path,
+		Branch:             m.Branch,
+		Host:               m.Host,
+		Model:              m.Model,
+		Effort:             m.Effort,
+		CostUSD:            m.CostUSD,
+		LastPromptTokens:   m.LastPromptTokens,
+		LastCacheHitTokens: m.LastCacheHitTokens,
+		ContextTokens:      m.ContextTokens,
+		ContextWindow:      m.ContextWindow,
+		Updated:            m.Updated,
+		History:            history,
+		Transcript:         m.Transcript,
+		Inbox:              m.Inbox,
+		Pending:            m.Pending,
 	}
 }
 
@@ -103,20 +115,26 @@ func (m storeAgentMeta) toPublicAgent() Agent {
 		copy(transcript, m.Transcript)
 	}
 	return Agent{
-		ID:         m.ID,
-		Name:       m.Name,
-		Role:       m.Role,
-		Parent:     m.Parent,
-		TaskID:     m.TaskID,
-		Status:     m.Status,
-		Summary:    m.Summary,
-		Project:    m.Project,
-		Path:       m.Path,
-		Branch:     m.Branch,
-		Host:       m.Host,
-		Model:      m.Model,
-		Updated:    m.Updated,
-		Transcript: transcript,
+		ID:                 m.ID,
+		Name:               m.Name,
+		Role:               m.Role,
+		Parent:             m.Parent,
+		TaskID:             m.TaskID,
+		Status:             m.Status,
+		Summary:            m.Summary,
+		Project:            m.Project,
+		Path:               m.Path,
+		Branch:             m.Branch,
+		Host:               m.Host,
+		Model:              m.Model,
+		Effort:             m.Effort,
+		CostUSD:            m.CostUSD,
+		LastPromptTokens:   m.LastPromptTokens,
+		LastCacheHitTokens: m.LastCacheHitTokens,
+		ContextTokens:      m.ContextTokens,
+		ContextWindow:      m.ContextWindow,
+		Updated:            m.Updated,
+		Transcript:         transcript,
 	}
 }
 
@@ -126,22 +144,28 @@ func storeMetaFromAgent(key string, a *Agent) storeAgentMeta {
 		id = key
 	}
 	return storeAgentMeta{
-		ID:         id,
-		Name:       a.Name,
-		Role:       a.Role,
-		Parent:     a.Parent,
-		TaskID:     a.TaskID,
-		Status:     a.Status,
-		Summary:    a.Summary,
-		Project:    a.Project,
-		Path:       a.Path,
-		Branch:     a.Branch,
-		Host:       a.Host,
-		Model:      a.Model,
-		Updated:    a.Updated,
-		Transcript: a.Transcript,
-		Inbox:      a.Inbox,
-		Pending:    a.Pending,
+		ID:                 id,
+		Name:               a.Name,
+		Role:               a.Role,
+		Parent:             a.Parent,
+		TaskID:             a.TaskID,
+		Status:             a.Status,
+		Summary:            a.Summary,
+		Project:            a.Project,
+		Path:               a.Path,
+		Branch:             a.Branch,
+		Host:               a.Host,
+		Model:              a.Model,
+		Effort:             a.Effort,
+		CostUSD:            a.CostUSD,
+		LastPromptTokens:   a.LastPromptTokens,
+		LastCacheHitTokens: a.LastCacheHitTokens,
+		ContextTokens:      a.ContextTokens,
+		ContextWindow:      a.ContextWindow,
+		Updated:            a.Updated,
+		Transcript:         a.Transcript,
+		Inbox:              a.Inbox,
+		Pending:            a.Pending,
 	}
 }
 

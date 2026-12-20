@@ -71,7 +71,12 @@ type tuiStyles struct {
 }
 
 func newTUIStyles() tuiStyles {
-	t := theme.DefaultTheme()
+	_, us := tuiLoadUserSettings()
+	return newTUIStylesFromTheme(tuiLoadActiveTheme(us.Theme))
+}
+
+func newTUIStylesFromTheme(t theme.Theme) tuiStyles {
+	t = theme.MergeWithDefault(t)
 	mode := theme.NormalizeMode(t.Mode)
 
 	s := tuiStyles{
@@ -423,7 +428,7 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 			avail = 10
 		}
 		hdr := m.styles.toolHeader.Render("● tool") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
-		if len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
+		if m.viewMode != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
 			return tuiIndentBlock(hdr)
 		}
 		outW := cw - 2
@@ -445,7 +450,7 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 			avail = 10
 		}
 		hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
-		if len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
+		if m.viewMode != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
 			return tuiIndentBlock(hdr)
 		}
 		outW := cw - 2

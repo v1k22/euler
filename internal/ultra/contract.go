@@ -31,13 +31,18 @@ type State struct {
 	Leases    map[string]*Lease
 }
 type Agent struct {
-	ID, Name, Role, Parent, TaskID, Status, Summary, Project, Path, Branch, Host, Model string
-	Live                                                                                string
-	Updated                                                                             int64
-	History                                                                             []llm.Message
-	Transcript                                                                          []Line
-	Inbox                                                                               []Envelope
-	Pending                                                                             *Envelope
+	ID, Name, Role, Parent, TaskID, Status, Summary, Project, Path, Branch, Host, Model, Effort string
+	Live                                                                                        string
+	CostUSD                                                                                     float64
+	LastPromptTokens                                                                            int
+	LastCacheHitTokens                                                                          int
+	ContextTokens                                                                               int
+	ContextWindow                                                                               int
+	Updated                                                                                     int64
+	History                                                                                     []llm.Message
+	Transcript                                                                                  []Line
+	Inbox                                                                                       []Envelope
+	Pending                                                                                     *Envelope
 }
 type Line struct {
 	Kind, Text string

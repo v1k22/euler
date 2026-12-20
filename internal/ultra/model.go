@@ -9,9 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
+	"euler/internal/auth"
+	"euler/internal/chatgpt"
 	"euler/internal/llm"
 )
 
@@ -31,13 +35,60 @@ const (
 	plannerCompactionAck   = "Understood. I have the compacted context summary and will continue strictly from these facts."
 )
 
+// plannerUsageHook receives real token usage, USD cost, and model context window
+// after each LLM call (Chat, Route, Compact) so the Engine can persist live cost
+// and cache-hit metrics without changing the Planner interface.
+type plannerUsageHook func(agentID, model string, u llm.Usage, costUSD float64, ctxWindow int, isMainChat bool)
+
+type plannerUsageAware interface {
+	SetUsageHook(fn plannerUsageHook)
+}
+
 type ultraPlanner struct {
-	models        map[string]string
-	effort        string
-	compactTokens int
-	apiKey        string
-	baseURL       string
-	allowNoAuth   bool
+	models          map[string]string
+	effort          string
+	compactTokens   int
+	apiKey          string
+	baseURL         string
+	allowNoAuth     bool
+	deepseekKey     string
+	deepseekBase    string
+	chatgptProfile  *chatgpt.Profile
+	customProviders llm.CustomProvidersFile
+	catalogModels   []llm.ModelInfo
+	contextWindows  map[string]int
+
+	hookMu    sync.RWMutex
+	usageHook plannerUsageHook
+}
+
+func (p *ultraPlanner) SetUsageHook(fn plannerUsageHook) {
+	p.hookMu.Lock()
+	p.usageHook = fn
+	p.hookMu.Unlock()
+}
+
+func (p *ultraPlanner) emitUsage(agentID, model string, client *llm.Client, u llm.Usage, isMainChat bool) {
+	p.hookMu.RLock()
+	fn := p.usageHook
+	p.hookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	costUSD := 0.0
+	if client != nil {
+		costUSD = client.CalculateUsageCost(model, u)
+	}
+	ctxWin := p.contextWindowFor(model)
+	fn(agentID, model, u, costUSD, ctxWin, isMainChat)
+}
+
+func (p *ultraPlanner) contextWindowFor(modelRef string) int {
+	norm := llm.NormalizeModelID(modelRef)
+	if w, ok := p.contextWindows[norm]; ok && w > 0 {
+		return w
+	}
+	return 0
 }
 
 // NewPlanner constructs a Planner backed by Euler's internal/llm client,
@@ -65,18 +116,75 @@ func NewPlanner(policy Policy, apiKey, baseURL string) Planner {
 		effectiveBase = llm.DefaultOpenCodeGoBaseURL
 	}
 
-	return &ultraPlanner{
-		models:        models,
-		effort:        effort,
-		compactTokens: policy.CompactTokens,
-		apiKey:        strings.TrimSpace(apiKey),
-		baseURL:       effectiveBase,
-		allowNoAuth:   trimmedBase != "",
+	p := &ultraPlanner{
+		models:         models,
+		effort:         effort,
+		compactTokens:  policy.CompactTokens,
+		apiKey:         strings.TrimSpace(apiKey),
+		baseURL:        effectiveBase,
+		allowNoAuth:    trimmedBase != "",
+		contextWindows: make(map[string]int),
 	}
+
+	// Seed catalog context windows & optional extra providers (DeepSeek, ChatGPT OAuth,
+	// ~/.euler/providers.json) for real daemons without disturbing offline mock-server tests.
+	if !p.allowNoAuth {
+		if authStore, err := auth.NewStore(""); err == nil {
+			p.deepseekKey, _ = authStore.ResolveAPIKey(auth.ProviderDeepSeek, "DEEPSEEK_API_KEY")
+		}
+		if p.deepseekKey == "" {
+			p.deepseekKey = strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY"))
+		}
+		p.deepseekBase = strings.TrimRight(strings.TrimSpace(os.Getenv("DEEPSEEK_BASE_URL")), "/")
+		if p.deepseekBase == "" {
+			p.deepseekBase = llm.DefaultDeepSeekBaseURL
+		}
+		if prof, err := chatgpt.Open("default"); err == nil {
+			p.chatgptProfile = prof
+		}
+		if provPath, err := llm.DefaultProvidersPath(); err == nil {
+			if cfg, err := llm.LoadCustomProviders(provPath); err == nil {
+				p.customProviders = cfg
+			}
+		}
+		if catPath, err := llm.DefaultCatalogPath(); err == nil {
+			if cat, err := llm.LoadCatalog(catPath); err == nil && len(cat.Models) > 0 {
+				p.catalogModels = cat.Models
+			}
+		}
+	}
+	for _, m := range llm.DefaultModels() {
+		if m.ContextWindow > 0 {
+			p.contextWindows[llm.NormalizeModelID(m.ID)] = m.ContextWindow
+		}
+	}
+	for _, m := range llm.DefaultOpenCodeGoModels() {
+		if m.ContextWindow > 0 {
+			p.contextWindows[llm.NormalizeModelID(m.ID)] = m.ContextWindow
+		}
+	}
+	for _, m := range p.catalogModels {
+		if m.ContextWindow > 0 {
+			p.contextWindows[llm.NormalizeModelID(m.ID)] = m.ContextWindow
+		}
+	}
+	for rawPID, spec := range p.customProviders.Providers {
+		pid := strings.ToLower(strings.TrimSpace(rawPID))
+		for _, ms := range spec.Models {
+			if ms.ContextWindow > 0 && strings.TrimSpace(ms.ID) != "" {
+				p.contextWindows[llm.FormatModelRef(pid, ms.ID)] = ms.ContextWindow
+			}
+		}
+	}
+	return p
 }
 
 func (p *ultraPlanner) clientForSession(sessionID string) *llm.Client {
-	c := llm.NewClient("", "", DefaultModel, p.effort)
+	dsBase := p.deepseekBase
+	if dsBase == "" {
+		dsBase = llm.DefaultDeepSeekBaseURL
+	}
+	c := llm.NewClient(dsBase, p.deepseekKey, DefaultModel, p.effort)
 	c.RegisterProvider(llm.ProviderConfig{
 		ID:             llm.ProviderOpenCodeGo,
 		Name:           "OpenCode Go",
@@ -86,8 +194,32 @@ func (p *ultraPlanner) clientForSession(sessionID string) *llm.Client {
 		ExtraHeaders:   map[string]string{"x-opencode-client": "euler"},
 		RequireSession: true,
 	})
+	if p.chatgptProfile != nil {
+		c.RegisterProvider(llm.ProviderConfig{
+			ID:           llm.ProviderChatGPT,
+			Name:         "ChatGPT (Plus / Pro)",
+			BaseURL:      chatgpt.ResourceBaseURL,
+			DefaultAPI:   llm.APIOpenAIResponses,
+			DisableStore: true,
+			HasAuth:      p.chatgptProfile.IsLoggedIn,
+			TokenSource:  p.chatgptProfile.AccessToken,
+		})
+	}
+	if len(p.customProviders.Providers) > 0 {
+		c.RegisterCustomProviders(p.customProviders)
+	}
+	if len(p.catalogModels) > 0 {
+		c.LoadCatalogModels(p.catalogModels)
+	}
 	c.SetSessionID(sessionID)
 	return c
+}
+
+func (p *ultraPlanner) effortForAgent(a Agent) string {
+	if e := strings.TrimSpace(a.Effort); e != "" {
+		return llm.NormalizeEffort(e)
+	}
+	return p.effort
 }
 
 func (p *ultraPlanner) modelForAgent(a Agent) string {
@@ -190,6 +322,7 @@ func (p *ultraPlanner) Chat(ctx context.Context, a Agent, system string, tools [
 	messages := plannerBuildChatMessages(system, a.History)
 	client := p.clientForSession(plannerSessionID("ultra-agent", a.ID))
 	model := p.modelForAgent(a)
+	effort := p.effortForAgent(a)
 
 	msg, _, err := client.StreamChatWithOptions(
 		ctx,
@@ -197,13 +330,16 @@ func (p *ultraPlanner) Chat(ctx context.Context, a Agent, system string, tools [
 		tools,
 		llm.ChatOptions{
 			Model:          model,
-			ThinkingEffort: p.effort,
+			ThinkingEffort: effort,
 		},
 		llm.StreamCallbacks{
 			OnContentDelta: func(delta string) {
 				if onText != nil && delta != "" {
 					onText(delta)
 				}
+			},
+			OnUsage: func(u llm.Usage) {
+				p.emitUsage(a.ID, model, client, u, true)
 			},
 		},
 	)
@@ -320,7 +456,11 @@ func (p *ultraPlanner) Route(ctx context.Context, request string, candidates []A
 			Model:          model,
 			ThinkingEffort: p.effort,
 		},
-		llm.StreamCallbacks{},
+		llm.StreamCallbacks{
+			OnUsage: func(u llm.Usage) {
+				p.emitUsage(Leader, model, client, u, false)
+			},
+		},
 	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -534,7 +674,11 @@ func (p *ultraPlanner) Compact(ctx context.Context, a Agent) ([]llm.Message, err
 			Model:          model,
 			ThinkingEffort: p.effort,
 		},
-		llm.StreamCallbacks{},
+		llm.StreamCallbacks{
+			OnUsage: func(u llm.Usage) {
+				p.emitUsage(a.ID, model, client, u, false)
+			},
+		},
 	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

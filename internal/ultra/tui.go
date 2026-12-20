@@ -13,6 +13,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	xansi "github.com/charmbracelet/x/ansi"
 
+	"euler/internal/llm"
+	"euler/internal/settings"
 	"euler/internal/termui"
 )
 
@@ -78,6 +80,32 @@ var tuiSlashCommands = []tuiSlashCommand{
 		aliases:     []string{"/ans"},
 		usage:       "<id> <choice#|text>",
 		description: "Answer a pending question (choice number or free text)",
+	},
+	{
+		name:        "/model",
+		usage:       "[provider/model [effort]]",
+		description: "List models or switch the attached agent's model live",
+	},
+	{
+		name:        "/effort",
+		usage:       "[off|low|medium|high|xhigh|max]",
+		description: "Show or switch the attached agent's thinking effort",
+	},
+	{
+		name:        "/views",
+		aliases:     []string{"/view"},
+		usage:       "[minimalistic|default|expanded]",
+		description: "Switch transcript detail view in place",
+	},
+	{
+		name:        "/context",
+		description: "Show attached agent context usage, cache hit %, and $ cost",
+	},
+	{
+		name:        "/theme",
+		aliases:     []string{"/themes"},
+		usage:       "[name]",
+		description: "List or switch Euler color theme",
 	},
 	{
 		name:        "/project",
@@ -173,8 +201,11 @@ type ultraTUI struct {
 	pollTimeout   time.Duration
 	actionTimeout time.Duration
 
-	styles tuiStyles
-	md     *tuiMarkdown
+	styles        tuiStyles
+	md            *tuiMarkdown
+	settingsStore *settings.Store
+	userSettings  settings.Settings
+	viewMode      string
 
 	width       int
 	height      int
@@ -210,7 +241,9 @@ type ultraTUI struct {
 
 func newUltraTUI(call Call, opts ...tuiOption) *ultraTUI {
 	baseCtx, cancel := context.WithCancel(context.Background())
-	styles := newTUIStyles()
+	stStore, userSettings := tuiLoadUserSettings()
+	styles := newTUIStylesFromTheme(tuiLoadActiveTheme(userSettings.Theme))
+	viewMode := tuiNormalizeUltraViewMode(userSettings.ViewMode)
 	m := &ultraTUI{
 		call:          call,
 		baseCtx:       baseCtx,
@@ -220,6 +253,9 @@ func newUltraTUI(call Call, opts ...tuiOption) *ultraTUI {
 		actionTimeout: tuiDefaultActionTimeout,
 		styles:        styles,
 		md:            newTUIMarkdown(styles.theme),
+		settingsStore: stStore,
+		userSettings:  userSettings,
+		viewMode:      viewMode,
 		width:         80,
 		height:        24,
 		mode:          tuiModePrompt,
@@ -640,9 +676,11 @@ func (m *ultraTUI) syncActiveTranscript(ctx *termui.Context) {
 		return
 	}
 	if tuiLinesHavePrefix(ag.Transcript, m.renderedLines) {
-		for _, ln := range ag.Transcript[len(m.renderedLines):] {
-			m.commitTranscriptLine(ag, ln, ctx)
+		if m.viewMode == "minimalistic" && len(ag.Transcript) > len(m.renderedLines) {
+			m.resetAndRenderActive(ctx)
+			return
 		}
+		m.commitTranscriptSlice(ag, ag.Transcript[len(m.renderedLines):], ctx)
 		m.renderedLines = slices.Clone(ag.Transcript)
 		return
 	}
@@ -663,9 +701,7 @@ func (m *ultraTUI) resetAndRenderActive(ctx *termui.Context) {
 	ctx.Commit(m.renderStartupHeader(ag, m.taskForAgent(ag)) + "\n")
 
 	if liveAg, ok := m.agentByID(m.activeAgent); ok {
-		for _, ln := range liveAg.Transcript {
-			m.commitTranscriptLine(liveAg, ln, ctx)
-		}
+		m.commitTranscriptSlice(liveAg, liveAg.Transcript, ctx)
 		m.renderedLines = slices.Clone(liveAg.Transcript)
 		if len(liveAg.Transcript) == 0 && m.activeAgent != Leader {
 			ctx.Commit(m.renderNotice("No transcript activity yet for "+tuiAgentLabel(liveAg)+".") + "\n")
@@ -955,6 +991,23 @@ func (m *ultraTUI) dispatchSlashCommand(raw string, ctx *termui.Context) {
 
 	case "/answer":
 		m.handleAnswerCommand(rest, ctx)
+
+	case "/model":
+		m.handleModelCommand(rest, ctx)
+
+	case "/effort":
+		m.handleEffortCommand(rest, ctx)
+
+	case "/views":
+		m.handleViewsCommand(rest, ctx)
+
+	case "/context":
+		if ctx != nil {
+			ctx.Commit(m.renderContextReport(m.activeAgentInfo(m.activeAgent)) + "\n")
+		}
+
+	case "/theme":
+		m.handleThemeCommand(rest, ctx)
 
 	case "/project":
 		if rest == "" {
@@ -1484,24 +1537,33 @@ func (m *ultraTUI) renderFooter(activeAg Agent) string {
 		hint = "retrying status..."
 	case tuiStatusRunning(activeAg.Status):
 		leftStatus = m.spinnerView() + " " + tuiAgentLabel(activeAg) + " " + activeAg.Status
-		hint = "Enter steer · /agent-view · /help"
+		hint = "Enter steer · Shift+Tab agents"
 	case len(m.slashSuggestions()) > 0:
 		leftStatus = tuiDefaultStatus(activeAg.Status)
 		hint = "↑/↓ select · Tab complete · Enter run · Esc dismiss"
 	default:
 		leftStatus = tuiDefaultStatus(activeAg.Status)
-		hint = "/agent-view · /questions · /help · /quit"
+		hint = ""
 	}
 
 	var rightParts []string
 	if len(m.snap.Questions) > 0 {
 		rightParts = append(rightParts, m.styles.warnBadge.Render(fmt.Sprintf("?%d", len(m.snap.Questions))))
 	}
-	rightParts = append(rightParts, m.styles.footer.Render("to:"+tuiAgentLabel(activeAg)))
-	if proj := tuiShortProject(m.effectiveProject(activeAg)); proj != "" {
-		rightParts = append(rightParts, m.styles.footer.Render(proj))
+	if activeAg.ID != "" && activeAg.ID != Leader {
+		rightParts = append(rightParts, m.styles.footer.Render("to:"+tuiAgentLabel(activeAg)))
 	}
-	rightFooter := strings.Join(rightParts, m.styles.footer.Render(" · ")) + " "
+	effort := activeAg.Effort
+	if effort == "" {
+		effort = policyDefaultEffort
+	}
+	effortRendered := m.styles.footer.Render(effort)
+	if tuiIsHighCostEffort(effort) {
+		effortRendered = m.styles.failBadge.Render(effort)
+	}
+	rightParts = append(rightParts, m.styles.footer.Render(llm.FormatCost(m.totalCostUSD())))
+	rightParts = append(rightParts, m.styles.footer.Render(tuiFormatFooterModel(activeAg.Model)+":")+effortRendered)
+	rightFooter := strings.Join(rightParts, m.styles.footer.Render("  ·  ")) + " "
 
 	leftCompact := " " + m.styles.footer.Render(leftStatus)
 	leftFull := leftCompact
