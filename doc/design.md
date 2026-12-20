@@ -443,3 +443,11 @@ This document records numbered architectural and technical design decisions for 
 - **Decision:** An Ultra-only `termui.Program` with a passive tree, `/agent-view` picker, addressed input and independent drafts. Switching attachment is client-side.
 - **Rationale:** Preserve the familiar terminal and native input behavior while keeping the Leader available. Agent messages should never go to whichever session happens to be focused when a response arrives.
 - **Revisit if:** large trees, scrollback replay or terminal bandwidth justify an incremental event stream or alternative client.
+
+## Decision 029: Durable groups with one active worker per session
+
+- **Context:** The Leader must answer while independent agents collaborate, ask questions or wait for equipment.
+- **Options:** Shared transcript, direct nested agent calls, or a durable inbox and independent per-session workers.
+- **Decision:** Serialize each agent's work via its own inbox, run distinct agents in parallel, and store questions, task evidence, handoffs and knowledge separately from model history. Expose role-specific tools; coordinate shell use through central path/host leases. Use local Linux process groups, Landlock and syscall restrictions; do not consider these a general untrusted-code VM.
+- **Rationale:** A single owner can consolidate a group without being on every communication path. Processes are disposable; ambiguous interrupted work must not be replayed automatically.
+- **Revisit if:** interrupted operations need a separate resumable job supervisor, or coordination must extend to non-Euler processes or other operating systems.

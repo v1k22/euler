@@ -133,6 +133,10 @@ func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "ultra" {
+		os.Exit(runUltraCLI(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	opts, err := parseCLI(os.Args[1:], os.Stderr)
 	if err != nil {
 		if err == flag.ErrHelp {

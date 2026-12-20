@@ -1,0 +1,547 @@
+package ultra
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"euler/internal/llm"
+)
+
+const (
+	toolNameBash          = "bash"
+	toolNameDelegate      = "delegate"
+	toolNameSendPeer      = "send_peer"
+	toolNameBoardPublish  = "board_publish"
+	toolNameBoardRead     = "board_read"
+	toolNameWait          = "wait"
+	toolNameAskUser       = "ask_user"
+	toolNameMemoryPublish = "memory_publish"
+	toolNameMemorySearch  = "memory_search"
+)
+
+// tools returns the role-scoped tool schemas exposed to an agent.
+// Leader never receives bash or wait; Junior never receives delegate.
+func (e *Engine) tools(a Agent) []llm.Tool {
+	role := collabEffectiveRole(a)
+	switch role {
+	case Leader:
+		return []llm.Tool{
+			toolDefDelegateLeader(),
+			toolDefSendPeer(),
+			toolDefBoardPublish(),
+			toolDefBoardRead(),
+			toolDefAskUser(),
+			toolDefMemoryPublish(),
+			toolDefMemorySearch(),
+		}
+	case "senior":
+		return []llm.Tool{
+			toolDefBash(),
+			toolDefDelegateSenior(),
+			toolDefSendPeer(),
+			toolDefBoardPublish(),
+			toolDefBoardRead(),
+			toolDefWait(),
+			toolDefAskUser(),
+			toolDefMemoryPublish(),
+			toolDefMemorySearch(),
+		}
+	case "junior":
+		return []llm.Tool{
+			toolDefBash(),
+			toolDefSendPeer(),
+			toolDefBoardPublish(),
+			toolDefBoardRead(),
+			toolDefWait(),
+			toolDefAskUser(),
+			toolDefMemoryPublish(),
+			toolDefMemorySearch(),
+		}
+	default:
+		return []llm.Tool{
+			toolDefBoardRead(),
+			toolDefMemorySearch(),
+		}
+	}
+}
+
+// execute validates role authorization, parses tool arguments, runs the tool,
+// and returns (result, suspend, err). When suspend is true (wait / ask_user),
+// the engine suspends the current agent turn until awakened.
+func (e *Engine) execute(ctx context.Context, a Agent, call llm.ToolCall) (result string, suspend bool, err error) {
+	if e == nil {
+		return "", false, errors.New("ultra engine is nil")
+	}
+
+	// Reload fresh agent snapshot for authoritative role/bindings when store is available.
+	fresh := a
+	if e.store != nil && strings.TrimSpace(a.ID) != "" {
+		_ = e.store.View(func(st *State) error {
+			if cur := st.Agents[a.ID]; cur != nil {
+				fresh = *cur
+			}
+			return nil
+		})
+	}
+	role := collabEffectiveRole(fresh)
+	name := strings.TrimSpace(call.Function.Name)
+
+	switch name {
+	case toolNameBash:
+		if role != "senior" && role != "junior" {
+			return "", false, fmt.Errorf("role %q is not allowed to execute bash; delegate engineering work to a senior", role)
+		}
+		var args collabBashArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid bash arguments: %w", err)
+		}
+		if strings.TrimSpace(args.Command) == "" {
+			return "", false, errors.New("bash command is required")
+		}
+		out, err := collabShell(e, ctx, fresh, args.Command)
+		return out, false, err
+
+	case toolNameDelegate:
+		switch role {
+		case Leader:
+			var args collabDelegateLeaderArgs
+			if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+				return "", false, fmt.Errorf("invalid delegate arguments: %w", err)
+			}
+			res, err := collabDelegateLeader(ctx, e, fresh, args)
+			return res, false, err
+		case "senior":
+			var args collabDelegateSeniorArgs
+			if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+				return "", false, fmt.Errorf("invalid delegate arguments: %w", err)
+			}
+			res, err := collabDelegateSenior(ctx, e, fresh, args)
+			return res, false, err
+		default:
+			return "", false, fmt.Errorf("role %q cannot delegate work", role)
+		}
+
+	case toolNameSendPeer:
+		var args collabSendPeerArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid send_peer arguments: %w", err)
+		}
+		res, err := collabSendPeer(e, fresh, args)
+		return res, false, err
+
+	case toolNameBoardPublish:
+		var args collabBoardPublishArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid board_publish arguments: %w", err)
+		}
+		res, err := collabBoardPublish(e, fresh, args)
+		return res, false, err
+
+	case toolNameBoardRead:
+		var args collabBoardReadArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid board_read arguments: %w", err)
+		}
+		res, err := collabBoardRead(e, fresh, args)
+		return res, false, err
+
+	case toolNameWait:
+		if role == Leader {
+			return "", false, errors.New("leader cannot call wait; acknowledge launches immediately and finish your turn")
+		}
+		if role != "senior" && role != "junior" {
+			return "", false, fmt.Errorf("role %q cannot call wait", role)
+		}
+		var args collabWaitArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid wait arguments: %w", err)
+		}
+		return collabWait(e, fresh, args)
+
+	case toolNameAskUser:
+		var args collabAskUserArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid ask_user arguments: %w", err)
+		}
+		return collabAskUser(e, fresh, args)
+
+	case toolNameMemoryPublish:
+		var args collabMemoryPublishArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid memory_publish arguments: %w", err)
+		}
+		res, err := collabMemoryPublish(e, fresh, args)
+		return res, false, err
+
+	case toolNameMemorySearch:
+		var args collabMemorySearchArgs
+		if err := collabDecodeArgs(call.Function.Arguments, &args); err != nil {
+			return "", false, fmt.Errorf("invalid memory_search arguments: %w", err)
+		}
+		res, err := collabMemorySearch(e, fresh, args)
+		return res, false, err
+
+	default:
+		return "", false, fmt.Errorf("unknown tool %q", name)
+	}
+}
+
+func collabDecodeArgs(raw string, dst any) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		trimmed = "{}"
+	}
+	if err := json.Unmarshal([]byte(trimmed), dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func toolDefBash() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameBash,
+			Description: "Execute a bash command inside your bound workspace checkout (and host if configured). Subject to task validation, workspace lease checks, and READONLY enforcement.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{
+						"type":        "string",
+						"description": "The bash command to execute.",
+					},
+				},
+				"required": []string{"command"},
+			},
+		},
+	}
+}
+
+func toolDefDelegateLeader() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameDelegate,
+			Description: "Launch a new Group (Task) delegated to an available Senior (by existing ID/name, routed by expertise, or newly created). Returns immediately so you can acknowledge the launch to the user without blocking.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title": map[string]any{
+						"type":        "string",
+						"description": "Short descriptive Group/Task title.",
+					},
+					"instructions": map[string]any{
+						"type":        "string",
+						"description": "Full explicit task instructions, deliverables, relevant skill references, and user constraints.",
+					},
+					"criteria": map[string]any{
+						"type":        "string",
+						"description": "Concrete acceptance criteria defining when the Group/Task is complete.",
+					},
+					"senior": map[string]any{
+						"type":        "string",
+						"description": "Optional existing idle Senior ID/name to reuse, or a new display name for a newly created Senior.",
+					},
+					"expertise": map[string]any{
+						"type":        "string",
+						"description": "Optional role/expertise label (e.g., 'backend-go', 'security-review') used for routing or naming a new Senior.",
+					},
+					"project": map[string]any{
+						"type":        "string",
+						"description": "Optional target project (must be the active project or a registered policy project name/path).",
+					},
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Optional subdirectory strictly inside the authorized project checkout. Unrestricted paths outside the project root are rejected.",
+					},
+					"host": map[string]any{
+						"type":        "string",
+						"description": "Optional remote host inventory ID (must appear in policy.Hosts allowlist).",
+					},
+					"read_only": map[string]any{
+						"type":        "boolean",
+						"description": "Optional. Set true to enforce READONLY mode on this Group. Automatically true if Leader's active task is READONLY.",
+					},
+				},
+				"required": []string{"title", "instructions", "criteria"},
+			},
+		},
+	}
+}
+
+func toolDefDelegateSenior() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameDelegate,
+			Description: "Delegate a named sub-assignment on your current Group/Task to an eligible idle Junior under you (or create a new Junior). Busy Juniors are never reused; the runtime checks parent/project/path/host/status eligibility and consults the router when eligible Juniors exist.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Short named assignment / Junior label (e.g., 'parser-impl', 'unit-tests').",
+					},
+					"instructions": map[string]any{
+						"type":        "string",
+						"description": "Full explicit assignment details, file/module boundaries, verification steps, and user constraints.",
+					},
+					"criteria": map[string]any{
+						"type":        "string",
+						"description": "Optional acceptance criteria specific to this Junior's slice (defaults to your Group's acceptance criteria).",
+					},
+					"junior": map[string]any{
+						"type":        "string",
+						"description": "Optional specific idle Junior ID or name under you to reuse.",
+					},
+					"expertise": map[string]any{
+						"type":        "string",
+						"description": "Optional specialization hint used when routing among idle Juniors.",
+					},
+					"project": map[string]any{
+						"type":        "string",
+						"description": "Optional target project (must match your current project or a registered policy project).",
+					},
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Optional subdirectory strictly inside the authorized checkout path. Unrestricted paths are rejected.",
+					},
+					"host": map[string]any{
+						"type":        "string",
+						"description": "Optional remote host from policy allowlist (defaults to your bound host).",
+					},
+				},
+				"required": []string{"name", "instructions"},
+			},
+		},
+	}
+}
+
+func toolDefSendPeer() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameSendPeer,
+			Description: "Send a durable direct message to an authorized peer, child, or parent with explicit task and steering context. Automatically wakes peers in waiting_peer/idle status.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"to": map[string]any{
+						"type":        "string",
+						"description": "Recipient agent ID or display name.",
+					},
+					"message": map[string]any{
+						"type":        "string",
+						"description": "Explicit message body including instructions, findings, questions, or steering context.",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"enum":        []string{"peer", "steer", "request", "response"},
+						"description": "Optional message kind (default 'peer'; use 'steer' when redirecting a child or Senior).",
+					},
+					"task_id": map[string]any{
+						"type":        "string",
+						"description": "Optional explicit Task ID providing context (defaults to your active Task or recipient's Task).",
+					},
+					"reply_to": map[string]any{
+						"type":        "string",
+						"description": "Optional Envelope ID that this message replies to.",
+					},
+					"refs": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional versioned artifact or evidence references (e.g., 'api-spec@v2').",
+					},
+				},
+				"required": []string{"to", "message"},
+			},
+		},
+	}
+}
+
+func toolDefBoardPublish() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameBoardPublish,
+			Description: "Publish verified evidence, decisions, findings, or versioned artifact references to a Task board so peers, Seniors, and Leader can inspect them.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"text": map[string]any{
+						"type":        "string",
+						"description": "Concise evidence, decision, test result, or artifact summary.",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"enum":        []string{"evidence", "artifact", "decision", "finding", "test_result", "blocker", "note"},
+						"description": "Optional board entry kind (default 'evidence').",
+					},
+					"ref": map[string]any{
+						"type":        "string",
+						"description": "Optional artifact identifier/path (automatically versioned as '<ref>@v1', '<ref>@v2', ... unless already suffixed with '@v<N>').",
+					},
+					"task_id": map[string]any{
+						"type":        "string",
+						"description": "Optional target Task ID (defaults to your active Task).",
+					},
+				},
+				"required": []string{"text"},
+			},
+		},
+	}
+}
+
+func toolDefBoardRead() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameBoardRead,
+			Description: "Read published evidence, versioned artifact references, member statuses, and recorded handoffs from your Task board or another Group's board.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{
+						"type":        "string",
+						"description": "Optional Task ID to inspect (defaults to your active Task; Seniors and Leader may pass any Task ID or 'all').",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"description": "Optional entry kind filter (e.g., 'evidence', 'artifact', 'decision').",
+					},
+					"ref": map[string]any{
+						"type":        "string",
+						"description": "Optional artifact ref filter (matches exact versioned ref or base artifact name across versions).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Optional maximum number of board entries per task (default 50).",
+					},
+				},
+			},
+		},
+	}
+}
+
+func toolDefWait() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameWait,
+			Description: "Suspend your current session in waiting_peer or waiting_resource until awakened by a child handoff, peer message, or resource release.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"reason": map[string]any{
+						"type":        "string",
+						"description": "Clear explanation of what peer response, child handoff, or resource you are waiting for.",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"enum":        []string{"peer", "resource"},
+						"description": "Optional wait type (default 'peer' -> waiting_peer; 'resource' -> waiting_resource).",
+					},
+					"for_agents": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional list of agent IDs or names you are waiting on.",
+					},
+				},
+				"required": []string{"reason"},
+			},
+		},
+	}
+}
+
+func toolDefAskUser() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameAskUser,
+			Description: "Ask the user a blocking decision question with concrete options, routed via Leader. Suspends your session in waiting_user until the user answers.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"question": map[string]any{
+						"type":        "string",
+						"description": "Clear, concise question requiring a user decision.",
+					},
+					"options": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional concrete choices for the user (put recommended option first).",
+					},
+					"context": map[string]any{
+						"type":        "string",
+						"description": "Optional brief context explaining why this cannot be decided autonomously.",
+					},
+				},
+				"required": []string{"question"},
+			},
+		},
+	}
+}
+
+func toolDefMemoryPublish() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameMemoryPublish,
+			Description: "Publish durable, reusable knowledge to shared long-term memory scoped either to the current project or globally across all projects.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"kind": map[string]any{
+						"type":        "string",
+						"description": "Knowledge category (e.g., 'architecture', 'convention', 'decision', 'fact', 'pitfall', 'constraint').",
+					},
+					"text": map[string]any{
+						"type":        "string",
+						"description": "Concise durable fact, convention, or decision to share across sessions.",
+					},
+					"scope": map[string]any{
+						"type":        "string",
+						"enum":        []string{"project", "global"},
+						"description": "Optional visibility scope (default 'project'; use 'global' for cross-project conventions/knowledge).",
+					},
+				},
+				"required": []string{"kind", "text"},
+			},
+		},
+	}
+}
+
+func toolDefMemorySearch() llm.Tool {
+	return llm.Tool{
+		Type: "function",
+		Function: llm.ToolFunction{
+			Name:        toolNameMemorySearch,
+			Description: "Search shared long-term memory across project-scoped, global, or all-project knowledge.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Optional search keywords (omit to list most recent memories in scope).",
+					},
+					"scope": map[string]any{
+						"type":        "string",
+						"enum":        []string{"project", "global", "all"},
+						"description": "Optional scope filter (default 'project' which includes current project + global; 'global' for global only; 'all' for all projects).",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"description": "Optional category filter (e.g., 'architecture', 'decision', 'pitfall').",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Optional maximum number of results (default 15, max 50).",
+					},
+				},
+			},
+		},
+	}
+}
