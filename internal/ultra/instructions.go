@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"euler/internal/projectctx"
 	"euler/internal/skills"
 )
 
@@ -37,6 +38,9 @@ func (e *Engine) system(a Agent) string {
 
 	var b strings.Builder
 	b.WriteString(instrRolePrompt(a))
+	if projCtxSection := instrProjectContextSection(a); projCtxSection != "" {
+		b.WriteString(projCtxSection)
+	}
 	b.WriteString("\n\n")
 	b.WriteString(instrAuthoritativeBindings(a, st, pol))
 
@@ -598,6 +602,15 @@ func instrMemorySection(a Agent, st *State, pol Policy) string {
 	}
 	b.WriteString("Use memory_search to query additional or cross-project knowledge, and memory_publish to record durable findings.")
 	return b.String()
+}
+
+func instrProjectContextSection(a Agent) string {
+	// Skip local filesystem scanning for remote-host agents or unbound paths.
+	if strings.TrimSpace(a.Host) != "" || strings.TrimSpace(a.Path) == "" {
+		return ""
+	}
+	files := collabDiscoverProjectContext(a.Path)
+	return projectctx.FormatForSystemPrompt(files)
 }
 
 func instrSkillsSection(a Agent) string {

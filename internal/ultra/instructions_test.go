@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"euler/internal/projectctx"
 	"euler/internal/skills"
 )
 
@@ -348,5 +349,64 @@ func TestSystemPromptAdvertisesExternalPeerJuniorsAndSeniorFailures(t *testing.T
 		if !strings.Contains(sSys, want) {
 			t.Errorf("senior system prompt missing %q:\n%s", want, sSys)
 		}
+	}
+}
+
+func TestSystemPromptProjectContextLocalAndRemote(t *testing.T) {
+	h := newCollabTestHarness(t, Policy{Projects: map[string]string{"api": "/srv/api"}, Hosts: []string{"gpu-1"}}, func(st *State) {
+		st.Project = "/srv/api"
+		st.Agents[Leader] = &Agent{
+			ID:      Leader,
+			Name:    "Leader",
+			Role:    Leader,
+			Status:  "running",
+			Project: "/srv/api",
+			Path:    "/srv/api",
+		}
+		st.Agents["s1"] = &Agent{
+			ID:      "s1",
+			Name:    "Senior-Local",
+			Role:    "senior",
+			Parent:  Leader,
+			Status:  "running",
+			Project: "/srv/api",
+			Path:    "/srv/api",
+		}
+		st.Agents["s2"] = &Agent{
+			ID:      "s2",
+			Name:    "Senior-Remote",
+			Role:    "senior",
+			Parent:  Leader,
+			Status:  "running",
+			Project: "/srv/api",
+			Path:    "/srv/api",
+			Host:    "gpu-1",
+		}
+	})
+
+	prevHook := collabDiscoverProjectContextHook
+	t.Cleanup(func() { collabDiscoverProjectContextHook = prevHook })
+	collabDiscoverProjectContextHook = func(cwd string) []projectctx.File {
+		return []projectctx.File{{
+			Path:    cwd + "/AGENTS.md",
+			Content: "Always keep modules clean and well-tested.",
+		}}
+	}
+
+	// Local Leader & Senior get <project_context> immediately after the role prompt.
+	localSys := h.engine.system(Agent{ID: "s1", Role: "senior", Path: "/srv/api"})
+	if !strings.Contains(localSys, "<project_context>") || !strings.Contains(localSys, "Always keep modules clean and well-tested.") {
+		t.Fatalf("expected <project_context> in local Senior system prompt:\n%s", localSys)
+	}
+	roleIdx := strings.Index(localSys, "You are Euler Ultra Senior")
+	ctxIdx := strings.Index(localSys, "<project_context>")
+	if roleIdx < 0 || ctxIdx < roleIdx {
+		t.Fatalf("expected <project_context> after role prompt (roleIdx=%d, ctxIdx=%d)", roleIdx, ctxIdx)
+	}
+
+	// Remote Senior (Host != "") skips local machine's <project_context>.
+	remoteSys := h.engine.system(Agent{ID: "s2", Role: "senior", Path: "/srv/api", Host: "gpu-1"})
+	if strings.Contains(remoteSys, "<project_context>") {
+		t.Fatalf("expected remote Senior system prompt to omit local <project_context>:\n%s", remoteSys)
 	}
 }

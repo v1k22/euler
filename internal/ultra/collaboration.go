@@ -4,21 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"euler/internal/projectctx"
+	"euler/internal/settings"
 	"euler/internal/skills"
 )
 
 // Test hooks (nil in production). Setting these in unit tests avoids spawning
 // background engine goroutines, shelling out, or scanning host workspaces.
 var (
-	collabWakeHook           func(id string)
-	collabShellHook          func(ctx context.Context, a Agent, command string) (string, error)
-	collabDiscoverSkillsHook func(path string) []skills.Skill
+	collabWakeHook                   func(id string)
+	collabShellHook                  func(ctx context.Context, a Agent, command string) (string, error)
+	collabDiscoverSkillsHook         func(path string) []skills.Skill
+	collabDiscoverProjectContextHook func(path string) []projectctx.File
 )
 
 type collabBashArgs struct {
@@ -132,11 +136,30 @@ func collabShell(e *Engine, ctx context.Context, a Agent, command string) (strin
 	return e.runBoundCommand(ctx, a, command)
 }
 
+func ultraImportSkillsEnabled() bool {
+	stStore, err := settings.NewStore("")
+	if err != nil {
+		return false
+	}
+	cur, err := stStore.Load()
+	if err != nil {
+		return false
+	}
+	return cur.ImportSkills
+}
+
 func collabDiscoverSkills(path string) []skills.Skill {
 	if collabDiscoverSkillsHook != nil {
 		return collabDiscoverSkillsHook(path)
 	}
-	return skills.DiscoverAll(path, "", false)
+	return skills.DiscoverAll(path, os.Getenv("EULER_SKILLS_DIR"), ultraImportSkillsEnabled())
+}
+
+func collabDiscoverProjectContext(path string) []projectctx.File {
+	if collabDiscoverProjectContextHook != nil {
+		return collabDiscoverProjectContextHook(path)
+	}
+	return projectctx.Discover(path, projectctx.DefaultGlobalDir())
 }
 
 // finish is called by the engine worker AFTER the assistant's final answer has

@@ -97,7 +97,7 @@ var (
 	shellReapGrace        = 2 * time.Second
 	shellSandboxProbeFn   = sandboxCheckSupport
 	shellDiscoverSkillsFn = func(workDir string) []skills.Skill {
-		return skills.DiscoverAll(workDir, os.Getenv("EULER_SKILLS_DIR"), false)
+		return skills.DiscoverAll(workDir, os.Getenv("EULER_SKILLS_DIR"), ultraImportSkillsEnabled())
 	}
 	shellRemoteBinary = "remote"
 	shellRemoteCmdFn  = shellBuildRemoteCommand
@@ -1233,11 +1233,8 @@ func shellCollectSkillReadPaths(workDir, projectRoot string) []string {
 		trustedSkillRoots = append(trustedSkillRoots, canon)
 	}
 
-	if homeRaw != "" {
-		addTrustedRoot(filepath.Join(homeRaw, ".euler", "skills"))
-	}
-	if override := strings.TrimSpace(os.Getenv("EULER_SKILLS_DIR")); override != "" && filepath.IsAbs(override) {
-		addTrustedRoot(override)
+	for _, root := range skills.DefaultRoots("", homeRaw, os.Getenv("EULER_SKILLS_DIR"), ultraImportSkillsEnabled()) {
+		addTrustedRoot(root.Path)
 	}
 	if projectRoot != "" {
 		addTrustedRoot(filepath.Join(projectRoot, ".euler", "skills"))

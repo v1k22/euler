@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"euler/internal/llm"
+	"euler/internal/projectctx"
 	"euler/internal/skills"
 )
 
@@ -84,6 +85,7 @@ func newCollabTestHarness(t *testing.T, pol Policy, seed func(*State)) *collabTe
 	prevWake := collabWakeHook
 	prevShell := collabShellHook
 	prevSkills := collabDiscoverSkillsHook
+	prevProjCtx := collabDiscoverProjectContextHook
 	collabWakeHook = func(id string) {
 		h.woken = append(h.woken, id)
 	}
@@ -97,10 +99,14 @@ func newCollabTestHarness(t *testing.T, pol Policy, seed func(*State)) *collabTe
 	collabDiscoverSkillsHook = func(_ string) []skills.Skill {
 		return append([]skills.Skill(nil), h.skills...)
 	}
+	collabDiscoverProjectContextHook = func(_ string) []projectctx.File {
+		return nil
+	}
 	t.Cleanup(func() {
 		collabWakeHook = prevWake
 		collabShellHook = prevShell
 		collabDiscoverSkillsHook = prevSkills
+		collabDiscoverProjectContextHook = prevProjCtx
 	})
 	return h
 }

@@ -337,11 +337,21 @@ func (m *ultraTUI) renderStartupHeader(a Agent, task *Task) string {
 		if proj := m.effectiveProject(a); proj != "" {
 			metaParts = append(metaParts, "project: "+tuiShortProject(proj))
 		}
+		if ctxFiles := m.discoverActiveProjectContext(a); len(ctxFiles) == 1 {
+			metaParts = append(metaParts, filepath.Base(ctxFiles[0].Path))
+		} else if len(ctxFiles) > 1 {
+			metaParts = append(metaParts, fmt.Sprintf("%d context files", len(ctxFiles)))
+		}
+		if skList := m.discoverActiveSkills(a); len(skList) == 1 {
+			metaParts = append(metaParts, "1 skill")
+		} else if len(skList) > 1 {
+			metaParts = append(metaParts, fmt.Sprintf("%d skills", len(skList)))
+		}
 		if a.Status != "" {
 			metaParts = append(metaParts, "status: "+a.Status)
 		}
 		metaLine := tuiIndentBlock(m.styles.headerMeta.Width(cw).Render(strings.Join(metaParts, "  ·  ")))
-		hintLine := tuiIndentBlock(m.styles.headerMeta.Width(cw).Render("Type a prompt below (/agent-view, /questions, /agents, /help, /quit)."))
+		hintLine := tuiIndentBlock(m.styles.headerMeta.Width(cw).Render("Type a prompt below (/agent-view, /skills, /model, /views, /questions, /help, /quit)."))
 		return strings.Join([]string{header, "", metaLine, hintLine}, "\n")
 	}
 

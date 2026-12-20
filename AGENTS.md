@@ -59,6 +59,7 @@ echo "list go files" | ./euler -p -
 | `--session <id>` | `-s` | Resume an existing saved session by exact ID or unambiguous prefix (works in both headless and TUI modes). |
 | `--list-models [filter]` | — | Print the model catalog table (`provider`, `model`, `context`, `max-out`, `thinking`, `images`) matching `pi --list-models`. |
 | `update --models` | — | Refresh `~/.euler/models.json` from every authenticated provider (DeepSeek, OpenCode Go, ChatGPT, and `~/.euler/providers.json`). |
+| `ultra [subcommand]` | — | Launch or control **Euler Ultra** (`euler ultra`, `euler ultra -p "..."`, `euler ultra status --json`, `euler ultra reconcile <job> --confirmed-stopped`, `euler ultra --help`). |
 
 ### Environment Variables
 
@@ -81,6 +82,7 @@ echo "list go files" | ./euler -p -
 | `EULER_SYSTEM_PROMPT_FILE` | No | `prompt/system.md` | Optional path to override the system prompt file (checked in CWD, then next to the `euler` binary). |
 | `EULER_COMPACT_PROMPT_FILE` | No | `prompt/compact.md` | Optional path to override the auto-compaction prompt file (checked in CWD, then next to the `euler` binary). |
 | `EULER_ENHANCED_PROMPT_FILE` | No | `prompt/enhanced.md` | Optional path to override the Enhanced-view 1-line summary prompt file (checked in CWD, then next to the `euler` binary). |
+| `EULER_ULTRA_DIR` | No | `~/.euler/ultra` | Private per-user state directory for the Euler Ultra daemon (`ultra.db`, Unix socket, `policies.json`). |
 
 ## Project Structure
 
@@ -88,15 +90,19 @@ echo "list go files" | ./euler -p -
 /root/workspace/euler/
 ├── README.md                  # Public project overview, quick start, CLI, & slash commands
 ├── AGENTS.md                  # Single point of entrypoint & living architecture doc
+├── ARCHITECTURE.md            # Euler Ultra multi-agent architecture & invariants specification
 ├── doc/
-│   └── design.md              # Numbered architectural & design decisions log
+│   ├── design.md              # Numbered architectural & design decisions log (incl. Decisions 027–029 for Ultra)
+│   └── ultra-testing.md       # Testing guide & isolation conventions for Euler Ultra
 ├── prompt/
 │   ├── system.md              # Editable Markdown system prompt loaded at runtime
 │   ├── compact.md             # Editable Markdown auto-compaction prompt (Newton/Pi structured summary format)
 │   └── enhanced.md            # Editable Markdown prompt for Enhanced-view background 1-line status summaries
-├── go.mod / go.sum            # Go module definition (Go 1.27+, x/term, Lipgloss, Glamour)
+├── go.mod / go.sum            # Go module definition (Go 1.27+, x/term, Lipgloss, Glamour, bbolt)
 ├── main.go                    # Entrypoint: parses CLI flags, loads config/store, runs headless or termui TUI
 ├── main_test.go               # Unit tests for CLI flag parsing
+├── ultra.go                   # `euler ultra` CLI subcommand & private Unix-socket daemon launcher
+├── ultra_test.go              # Unit tests for `euler ultra` CLI flags & daemon wiring
 └── internal/
     ├── auth/
     │   ├── store.go           # Atomic 0600 JSON credential store (~/.euler/auth.json) & env fallback resolver
@@ -179,6 +185,30 @@ echo "list go files" | ./euler -p -
         ├── session_ui.go      # Session auto-save, bottom borderless /resume picker, and scrollback restoration
         ├── app.go             # Euler TUI controller (uiMode state machine, live streaming + scrollback commits)
         └── app_test.go        # View, scrollback commit, /model, /effort, /views, /resume, /q, auto-suggest, and Markdown tests
+    └── ultra/                 # Opt-in Euler Ultra multi-agent runtime (`euler ultra`, developed on branch `feature/ultra`)
+        ├── contract.go        # Core domain types: Agent, Thread, Question, Group, BoardEntry, Lease, Job, Snapshot
+        ├── store.go           # Atomic transactional bbolt persistence (`~/.euler/ultra/ultra.db`)
+        ├── daemon.go          # Private Unix-socket daemon (`0700`/`0600`) & client RPC transport
+        ├── policy.go          # Role/model/effort policy loader (`~/.euler/ultra/policies.json` + CLI overrides)
+        ├── model.go           # Multi-provider planner reusing `internal/llm`, `internal/auth`, `internal/chatgpt`, `~/.euler/models.json`, `~/.euler/providers.json` + live USD cost & KV cache tracking
+        ├── engine.go          # Control-plane RPC dispatcher (`status`, `prompt`, `model`, `effort`, `answer`, `reconcile`, etc.) & background job lifecycle
+        ├── worker.go          # Per-agent execution loop, edit-reservation lifecycle, & delegation wakeup
+        ├── instructions.go    # Role system-prompt builder reusing `internal/projectctx` (`<project_context>`) & `internal/skills` (`<available_skills>`)
+        ├── tools.go           # Role-scoped tool definitions (Leader has no shell; Seniors/Juniors get confined shell & board/delegation tools)
+        ├── collaboration.go   # Delegation, peer messaging, board publish, memory search, skill & project-context discovery
+        ├── shell.go           # Linux Landlock/confinement & SSH remote command runner (grants read access to active skills)
+        ├── binding.go         # Authoritative checkout/branch/inode pinning & stale-branch reset on delegation reassignment
+        ├── phase.go           # Hybrid per-repo edit reservations preventing concurrent overlapping edits
+        ├── validation.go      # Versioned `build`/`pass`/`fail` claim verification on board publish & Senior finish
+        ├── knowledge.go       # Evidence capture on Senior finish & historical memory lookup
+        ├── lease.go           # Distributed lease management for active agents and jobs
+        ├── reconcile.go       # Operator reconciliation (`euler ultra reconcile <job> --confirmed-stopped`)
+        ├── live.go            # Live streaming event fan-out from daemon to attached TUI clients
+        ├── tui.go             # Ultra `termui.Program` controller, slash command dispatch, & agent focus switching
+        ├── tui_render.go      # Startup banner (project context + skills badges), transcript rendering, & live chrome
+        ├── tui_tree.go        # Interactive `/agent-view` hierarchy tree & status sidebar under the prompt bar
+        ├── tui_parity.go      # Classic Euler parity: active `~/.euler/themes/*.json` + `/theme`, right-aligned `$cost · provider/model:effort` footer, `/views`, `/model`, `/effort`, `/context`, `/skills`
+        └── *_test.go          # Unit & integration tests for every Ultra subsystem (isolated `EULER_ULTRA_DIR` & mock remote execution)
 ```
 
 ## Harness Specification
@@ -325,8 +355,18 @@ EULER_LIVE_TEST=1 go test -v ./internal/agent -run TestLiveDeepSeekEndToEnd
 
 ## Euler Ultra (opt-in)
 
-`internal/ultra` is the separate multi-agent runtime. See `ARCHITECTURE.md` and decision 027. Preserve default Euler TUI, headless, provider and session behavior. Do not commit local policy, runtime databases, user transcripts, test credentials or model output. Ultra data belongs in a private per-user directory, never the repository.
+Euler Ultra (`euler ultra`) is Euler's opt-in multi-agent runtime developed directly in this repository on branch **`feature/ultra`** (single repo, no separate worktree — `main` stays clean for Classic Euler, and default Euler TUI, headless `-p`, provider, and session behavior are preserved verbatim). See [ARCHITECTURE.md](ARCHITECTURE.md), [doc/design.md](doc/design.md) (Decisions 027–029), and [doc/ultra-testing.md](doc/ultra-testing.md).
 
-Ultra TUI: `internal/ultra/tui*.go` implements `termui.Program`. `/agent-view` toggles interactive selection of the status tree under the input. Arrow keys navigate; Enter attaches and targets input; Esc dismisses. Select Leader to return. `/questions` and `/answer` handle pending decisions without changing agent focus. Test with isolated `EULER_ULTRA_DIR` and scratch workspaces.
+### Architecture & Invariants
+- **Daemon & Storage:** `euler ultra` starts or reconnects to a private Unix-socket daemon storing transactional `bbolt` state in `~/.euler/ultra` (override: `EULER_ULTRA_DIR`). Never commit local policy, runtime databases, user transcripts, test credentials, or model output.
+- **3-Level Hierarchy + Peer Graph:** Leader (orchestration only — **never** granted a shell) → Seniors (repo/workstream owners) → Juniors (scoped sub-tasks), coordinated via threads, pending decision questions, groups, and a shared board.
+- **Safety & Execution Guarantees:** Linux command confinement (`shell.go`), authoritative checkout/branch/inode pinning (`binding.go`), hybrid per-repo edit reservations (`phase.go`), versioned `build`/`pass`/`fail` validation on board publish & Senior finish (`validation.go`), evidence capture + history lookup (`knowledge.go`), distributed leases (`lease.go`), and operator reconciliation (`euler ultra reconcile <job> --confirmed-stopped`).
+- **Multi-Provider Model Policy:** Reuses Classic Euler's full provider stack (`internal/llm`, `~/.euler/auth.json`, `~/.euler/chatgpt/`, `~/.euler/models.json`, `~/.euler/providers.json`) with per-role overrides (`--leader`, `--senior`, `--junior`, `--effort`, and `~/.euler/ultra/policies.json`) plus per-agent and total USD cost & KV cache tracking.
+- **Headless Controls:** Use `euler ultra --help` for non-interactive controls (`euler ultra -p "..."` enqueues work to the daemon and `euler ultra status --json` prints a state snapshot, distinct from classic `euler -p`).
 
-`euler ultra` starts or reconnects to a private Unix-socket daemon in `~/.euler/ultra` (override: `EULER_ULTRA_DIR`). `ultra.go` dispatches CLI and daemon startup; `internal/ultra` contains the worker engine, collaboration tools, bbolt store, OpenCode Go planner, leases and TUI. Use `euler ultra --help` for headless controls; `-p` enqueues and `status --json` snapshots, unlike classic `euler -p`. Never grant Leader a shell; respect task restrictions in all work. Server and command confinement target Linux. Use disposable directories and mock remote execution in tests.
+### Shared Euler Features & TUI Parity
+Because Ultra lives in the same repository and shares Euler's `internal/*` packages and `~/.euler/` state, it reuses Classic Euler's core features directly:
+- **Skills (`internal/skills`):** Automatically loads skills from `.euler/skills` and `~/.euler/skills` (respecting `EULER_SKILLS_DIR` and `/settings import-skills` in `~/.euler/settings.json`), grants Landlock read access to discovered skill paths, shows the loaded skill count in the Ultra startup banner, and supports `/skills` (alias `/skill`) and `/skills <name> [task]` in the Ultra TUI.
+- **Project Context (`internal/projectctx`):** Discovers `EULER.md` / `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` from `~/.euler/` and project ancestors and injects `<project_context>` right after the agent's role prompt (for local agents), displaying the active context file in the Ultra startup banner.
+- **TUI Chrome & Commands (`internal/ultra/tui*.go`):** Implements `termui.Program` with active `~/.euler/themes/*.json` theme loading + `/theme`, right-aligned `$cost · provider/model:effort` footer (no static slash clutter), `/views [minimalistic|default|expanded]`, `/model`, `/effort`, `/context`, `/skills`, `/agent-view` (interactive tree navigation under the prompt bar: arrows navigate, `Enter` attaches, `Esc` dismisses, select Leader to return), and `/questions` / `/answer` (answer pending decisions without changing focus).
+- **Testing:** Test with isolated `EULER_ULTRA_DIR`, `EULER_SETTINGS_FILE`, `EULER_SKILLS_DIR`, and mock remote execution.

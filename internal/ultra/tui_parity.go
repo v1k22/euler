@@ -3,11 +3,14 @@ package ultra
 import (
 	"fmt"
 	"math"
+	"os"
 	"strings"
 
 	"euler/internal/agent"
 	"euler/internal/llm"
+	"euler/internal/projectctx"
 	"euler/internal/settings"
+	"euler/internal/skills"
 	"euler/internal/termui"
 	"euler/internal/theme"
 )
@@ -433,4 +436,95 @@ func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Con
 		}
 	}
 	flushRun()
+}
+
+func (m *ultraTUI) discoverActiveSkills(a Agent) []skills.Skill {
+	dir := strings.TrimSpace(a.Path)
+	if dir == "" {
+		dir = strings.TrimSpace(m.effectiveProject(a))
+	}
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	return collabDiscoverSkills(dir)
+}
+
+func (m *ultraTUI) discoverActiveProjectContext(a Agent) []projectctx.File {
+	dir := strings.TrimSpace(a.Path)
+	if dir == "" {
+		dir = strings.TrimSpace(m.effectiveProject(a))
+	}
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	return collabDiscoverProjectContext(dir)
+}
+
+func (m *ultraTUI) handleSkillsCommand(rest string, ctx *termui.Context) {
+	ag := m.activeAgentInfo(m.activeAgent)
+	found := m.discoverActiveSkills(ag)
+	trimmed := strings.TrimSpace(rest)
+	if trimmed == "" {
+		if ctx != nil {
+			ctx.Commit(m.renderSkillsReport(found) + "\n")
+		}
+		return
+	}
+
+	targetName, extraTask, _ := tuiSplitFirstToken(trimmed)
+	sk, err := skills.FindByName(found, targetName)
+	if err != nil {
+		if ctx != nil {
+			ctx.Commit(m.renderError(err.Error()) + "\n")
+		}
+		return
+	}
+
+	prompt := fmt.Sprintf("Use the skill %q by reading its full instructions at %s first, then follow it carefully.", sk.Name, sk.FilePath)
+	if strings.TrimSpace(extraTask) != "" {
+		prompt += "\n\nTask: " + strings.TrimSpace(extraTask)
+	}
+	m.submitPrompt("/skills "+trimmed, prompt, ctx)
+}
+
+func (m *ultraTUI) renderSkillsReport(list []skills.Skill) string {
+	scopeNote := "~/.euler/skills only"
+	if ultraImportSkillsEnabled() {
+		scopeNote = "all harnesses via import-skills"
+	}
+	header := m.styles.headerTitle.Render("Skills") +
+		m.styles.headerMeta.Render(fmt.Sprintf(" · %d loaded (%s)", len(list), scopeNote))
+	if len(list) == 0 {
+		return tuiIndentBlock(header + "\n" + m.styles.headerMeta.Render("No skills found. Add SKILL.md under ~/.euler/skills/ or .euler/skills/ (or enable import-skills in Classic Euler /settings)."))
+	}
+
+	maxName := 0
+	for _, sk := range list {
+		if len(sk.Name) > maxName {
+			maxName = len(sk.Name)
+		}
+	}
+	if maxName > 36 {
+		maxName = 36
+	}
+	cw := m.contentWidth()
+	var lines []string
+	lines = append(lines, header)
+	for _, sk := range list {
+		badge := fmt.Sprintf("[%s]", sk.Source)
+		pad := max(1, maxName-len(sk.Name)+2)
+		descBudget := cw - maxName - len(badge) - 6
+		if descBudget < 20 {
+			descBudget = 20
+		}
+		desc := tuiTruncateCols(tuiOneLine(sk.Description), descBudget)
+		lines = append(lines, fmt.Sprintf("%s%s%s  %s",
+			m.styles.userText.Render(sk.Name),
+			strings.Repeat(" ", pad),
+			m.styles.headerMeta.Render(badge),
+			m.styles.headerMeta.Render(desc),
+		))
+	}
+	lines = append(lines, m.styles.headerMeta.Render("Invoke explicitly with /skills <name> [task] · Primary dir: ~/.euler/skills"))
+	return tuiIndentBlock(strings.Join(lines, "\n"))
 }

@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	xansi "github.com/charmbracelet/x/ansi"
 
 	"euler/internal/llm"
+	"euler/internal/settings"
 	"euler/internal/termui"
 )
 
@@ -199,4 +203,98 @@ func TestUltraTUIFooterCostModelViewsAndContext(t *testing.T) {
 	ui.dispatchSlashCommand("/model chatgpt/gpt-6.3-astra high", ctx)
 	ui.dispatchSlashCommand("/effort xhigh", ctx)
 	_ = sentReqs
+}
+
+func TestUltraTUISkillsProjectContextAndImportSetting(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	skillsDir := filepath.Join(t.TempDir(), "skills")
+	projectDir := t.TempDir()
+
+	t.Setenv("EULER_SETTINGS_FILE", settingsPath)
+	t.Setenv("EULER_THEMES_DIR", filepath.Join(t.TempDir(), "themes"))
+	t.Setenv("EULER_SKILLS_DIR", skillsDir)
+
+	// 1. Default settings have import_skills=false; toggling in settings.json enables it.
+	if ultraImportSkillsEnabled() {
+		t.Fatalf("expected ultraImportSkillsEnabled()=false by default")
+	}
+	store, err := settings.NewStore(settingsPath)
+	if err != nil {
+		t.Fatalf("settings.NewStore: %v", err)
+	}
+	s := settings.Default()
+	s.ImportSkills = true
+	if err := store.Save(s); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+	if !ultraImportSkillsEnabled() {
+		t.Fatalf("expected ultraImportSkillsEnabled()=true after saving settings")
+	}
+	s.ImportSkills = false
+	if err := store.Save(s); err != nil {
+		t.Fatalf("store.Save(false): %v", err)
+	}
+
+	// 2. Seed one Euler skill and one project AGENTS.md.
+	skillDir := filepath.Join(skillsDir, "remote-ops")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll skill: %v", err)
+	}
+	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillFile, []byte("---\nname: remote-ops\ndescription: Run commands across remote hosts\n---\n# Remote Ops\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "AGENTS.md"), []byte("# Project Rules\nKeep it modular.\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile AGENTS.md: %v", err)
+	}
+
+	reqCh := make(chan Request, 4)
+	snap := Snapshot{
+		Project: projectDir,
+		Agents: []Agent{{
+			ID:     Leader,
+			Name:   Leader,
+			Role:   Leader,
+			Status: "idle",
+			Path:   projectDir,
+			Model:  "opencode-go/deepseek-v4.1-flash",
+			Effort: "high",
+		}},
+	}
+	ui := newUltraTUI(func(_ context.Context, req Request) (Snapshot, error) {
+		reqCh <- req
+		return snap, nil
+	})
+	ctx := termui.NewTestContext(110, 24)
+	ui.OnResize(110, 24, ctx)
+	ui.applySnapshot(snap, false, ctx)
+
+	// 3. Startup banner includes project context indicator and skill count.
+	banner := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(banner, "AGENTS.md") && !strings.Contains(banner, "context files") {
+		t.Fatalf("expected startup banner to mention project context (AGENTS.md or N context files):\n%s", banner)
+	}
+	if !strings.Contains(banner, "1 skill") {
+		t.Fatalf("expected startup banner to mention %q:\n%s", "1 skill", banner)
+	}
+
+	// 4. /skills lists the discovered skill and its description.
+	ui.dispatchSlashCommand("/skills", ctx)
+	skillsOut := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	for _, want := range []string{"Skills · 1 loaded", "remote-ops", "Run commands across remote hosts"} {
+		if !strings.Contains(skillsOut, want) {
+			t.Fatalf("expected %q in /skills output:\n%s", want, skillsOut)
+		}
+	}
+
+	// 5. /skills <name> [task] dispatches an Op="prompt" instructing the focused agent to read SKILL.md.
+	ui.dispatchSlashCommand("/skills remote-ops check host status", ctx)
+	select {
+	case last := <-reqCh:
+		if last.Op != "prompt" || !strings.Contains(last.Text, skillFile) || !strings.Contains(last.Text, "check host status") {
+			t.Fatalf("unexpected /skills prompt request: %+v", last)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for /skills remote-ops prompt request")
+	}
 }

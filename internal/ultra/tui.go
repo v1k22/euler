@@ -102,6 +102,12 @@ var tuiSlashCommands = []tuiSlashCommand{
 		description: "Show attached agent context usage, cache hit %, and $ cost",
 	},
 	{
+		name:        "/skills",
+		aliases:     []string{"/skill"},
+		usage:       "[name [task]]",
+		description: "List loaded skills or invoke a skill on the attached agent",
+	},
+	{
 		name:        "/theme",
 		aliases:     []string{"/themes"},
 		usage:       "[name]",
@@ -1005,6 +1011,9 @@ func (m *ultraTUI) dispatchSlashCommand(raw string, ctx *termui.Context) {
 		if ctx != nil {
 			ctx.Commit(m.renderContextReport(m.activeAgentInfo(m.activeAgent)) + "\n")
 		}
+
+	case "/skills":
+		m.handleSkillsCommand(rest, ctx)
 
 	case "/theme":
 		m.handleThemeCommand(rest, ctx)
