@@ -118,7 +118,7 @@ func (e *Engine) workerClaimWork(id string) (bool, error) {
 
 		if len(a.Inbox) == 0 {
 			if a.Status == "queued" {
-				nextStatus, _ := engineRestoreStatus(st, a)
+				nextStatus, _ := e.engineRestoreStatusFor(st, a)
 				a.Status = nextStatus
 				a.Updated = ts
 			}
@@ -868,7 +868,8 @@ func (e *Engine) workerAttachEphemeralState(a Agent) Agent {
 	}
 	dyn := e.dynamicContext(a)
 	budgetNote := e.workerBudgetNote(a)
-	if dyn == "" && budgetNote == "" {
+	bgNote := e.workerActiveBgNote(a)
+	if dyn == "" && budgetNote == "" && bgNote == "" {
 		return a
 	}
 	cp := a
@@ -880,6 +881,11 @@ func (e *Engine) workerAttachEphemeralState(a Agent) Agent {
 		suffix.WriteString(dyn)
 		suffix.WriteString("\n</ultra_state>")
 	}
+	if bgNote != "" {
+		suffix.WriteString("\n\n<active_background_jobs>\n")
+		suffix.WriteString(bgNote)
+		suffix.WriteString("\n</active_background_jobs>")
+	}
 	if budgetNote != "" {
 		suffix.WriteString("\n\n<budget_note>\n")
 		suffix.WriteString(budgetNote)
@@ -887,6 +893,23 @@ func (e *Engine) workerAttachEphemeralState(a Agent) Agent {
 	}
 	last.Content = strings.TrimRight(last.Content, "\n") + suffix.String()
 	return cp
+}
+
+func (e *Engine) workerActiveBgNote(a Agent) string {
+	bgs := e.engineActiveBgJobsFor(a.ID, a.TaskID)
+	if len(bgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Running background bash commands (you will be automatically woken when each finishes):\n")
+	for _, bg := range bgs {
+		fmt.Fprintf(&b, "- %s (pid=%d", bg.jobID, bg.pid)
+		if bg.logPath != "" {
+			fmt.Fprintf(&b, ", log=%s", bg.logPath)
+		}
+		fmt.Fprintf(&b, "): %s\n", instrOneLine(bg.command, 120))
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // workerBudgetNote emits an adaptive soft nudge (never a hard abort) when a

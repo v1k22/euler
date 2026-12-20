@@ -607,3 +607,262 @@ func TestSeniorMinimalisticDefaultAndThinkingVisibility(t *testing.T) {
 		t.Fatalf("expected live streaming preview to render Markdown instead of raw syntax:\n%s", liveMD)
 	}
 }
+
+// TestUltraBashParityBackgroundWakeupSteerCancelAndTimeout verifies Classic Euler
+// bash parity for Ultra Seniors/Juniors:
+//   - AI-chosen timeout_seconds (positive custom timeout and 0 = no timeout)
+//   - background: true launches in workspace, holds task completion in waiting_peer,
+//     stays steerable mid-wait with <active_background_jobs> context, auto-wakes on
+//     completion with exit code + output, and cleans up bg jobs on cancel.
+func TestUltraBashParityBackgroundWakeupSteerCancelAndTimeout(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+	repo := t.TempDir()
+	e, err := NewEngine(store, Policy{Effort: "medium"}, nil, repo)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer e.Close()
+
+	if err := store.Update(func(st *State) error {
+		st.Project = repo
+		st.Tasks["t-bg"] = &Task{
+			ID:      "t-bg",
+			Title:   "Background & timeout test",
+			Owner:   "sen-ravi",
+			Project: repo,
+			Status:  "running",
+			Mode:    TaskModeStandard,
+			Members: []string{"sen-ravi"},
+		}
+		st.Agents["sen-ravi"] = &Agent{
+			ID:      "sen-ravi",
+			Name:    "Ravi",
+			Role:    "senior",
+			Parent:  Leader,
+			Status:  "running",
+			TaskID:  "t-bg",
+			Project: repo,
+			Path:    repo,
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	// 1. Verify bash tool schema exposes background & timeout_seconds.
+	defs := e.tools(Agent{ID: "sen-ravi", Role: "senior"})
+	var bashProps map[string]any
+	for _, d := range defs {
+		if d.Function.Name == toolNameBash {
+			if props, ok := d.Function.Parameters["properties"].(map[string]any); ok {
+				bashProps = props
+			}
+		}
+	}
+	if bashProps == nil || bashProps["background"] == nil || bashProps["timeout_seconds"] == nil {
+		t.Fatalf("expected bash schema to expose background & timeout_seconds, got %#v", bashProps)
+	}
+
+	// 2. AI-chosen timeout_seconds=0 disables the default timeout even when shellCommandTimeout is tiny.
+	origTimeout := shellCommandTimeout
+	shellCommandTimeout = 120 * time.Millisecond
+	defer func() { shellCommandTimeout = origTimeout }()
+
+	outNoTO, _, err := e.execute(context.Background(), Agent{ID: "sen-ravi"}, llm.ToolCall{
+		ID: "tc-noto",
+		Function: llm.ToolCallFunction{
+			Name:      toolNameBash,
+			Arguments: `{"command":"sleep 0.25 && echo no-timeout-ok","timeout_seconds":0}`,
+		},
+	})
+	if err != nil || !strings.Contains(outNoTO, "no-timeout-ok") {
+		t.Fatalf("expected timeout_seconds=0 to disable timeout, got out=%q err=%v", outNoTO, err)
+	}
+
+	// Explicit positive timeout_seconds=1 triggers timeout on sleep 5.
+	shellCommandTimeout = origTimeout
+	_, _, toErr := e.execute(context.Background(), Agent{ID: "sen-ravi"}, llm.ToolCall{
+		ID: "tc-to",
+		Function: llm.ToolCallFunction{
+			Name:      toolNameBash,
+			Arguments: `{"command":"sleep 5","timeout_seconds":1}`,
+		},
+	})
+	if toErr == nil || !strings.Contains(toErr.Error(), "timed out") {
+		t.Fatalf("expected timeout_seconds=1 to time out, got err=%v", toErr)
+	}
+
+	// 3. background: true starts asynchronously, returns job_id/pid/log_file immediately,
+	//    holds finish() in waiting_peer, injects <active_background_jobs>, and auto-wakes on completion.
+	bgOut, suspend, err := e.execute(context.Background(), Agent{ID: "sen-ravi"}, llm.ToolCall{
+		ID: "tc-bg",
+		Function: llm.ToolCallFunction{
+			Name:      toolNameBash,
+			Arguments: `{"command":"sleep 0.35 && echo bg-parity-ok","background":true}`,
+		},
+	})
+	if err != nil || suspend {
+		t.Fatalf("background bash failed: suspend=%v err=%v out=%q", suspend, err, bgOut)
+	}
+	if !strings.Contains(bgOut, "started_in_background") || !strings.Contains(bgOut, "job_id: bg-") {
+		t.Fatalf("unexpected background start output: %q", bgOut)
+	}
+
+	// Active background job appears in ephemeral context so a mid-wait steer knows about it.
+	if note := e.workerActiveBgNote(Agent{ID: "sen-ravi", TaskID: "t-bg"}); !strings.Contains(note, "bg-1") {
+		t.Fatalf("expected active background job in workerActiveBgNote, got: %q", note)
+	}
+
+	// Calling finish() while bg-1 is running holds Ravi in waiting_peer instead of completing prematurely.
+	if err := e.finish(Agent{ID: "sen-ravi", TaskID: "t-bg"}, "Started bg-1, waiting for completion."); err != nil {
+		t.Fatalf("finish while bg running: %v", err)
+	}
+	var stAfterFinish string
+	_ = store.View(func(st *State) error {
+		stAfterFinish = st.Agents["sen-ravi"].Status
+		return nil
+	})
+	if stAfterFinish != "waiting_peer" {
+		t.Fatalf("expected Ravi held in waiting_peer while bg job runs, got %q", stAfterFinish)
+	}
+
+	// Wait for bg-1 to finish and verify automatic wake-up delivers bg_done envelope to Ravi's inbox.
+	woke := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = store.View(func(st *State) error {
+			ag := st.Agents["sen-ravi"]
+			for _, env := range ag.Inbox {
+				if env.Kind == "bg_done" && strings.Contains(env.Text, "bg-parity-ok") {
+					woke = true
+				}
+			}
+			for _, m := range st.Messages {
+				if m.To == "sen-ravi" && m.Kind == "bg_done" && strings.Contains(m.Text, "bg-parity-ok") {
+					woke = true
+				}
+			}
+			return nil
+		})
+		if woke {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !woke {
+		t.Fatal("expected automatic bg_done wakeup envelope with output 'bg-parity-ok'")
+	}
+
+	// 4. Cancel cleans up running background jobs owned by the cancelled agent.
+	_ = store.Update(func(st *State) error {
+		st.Agents["sen-ravi"].Status = "running"
+		st.Agents["sen-ravi"].Pending = nil
+		st.Agents["sen-ravi"].Inbox = nil
+		st.Tasks["t-bg"].Status = "running"
+		return nil
+	})
+	if _, _, err := e.execute(context.Background(), Agent{ID: "sen-ravi"}, llm.ToolCall{
+		ID: "tc-bg-long",
+		Function: llm.ToolCallFunction{
+			Name:      toolNameBash,
+			Arguments: `{"command":"sleep 30","background":true}`,
+		},
+	}); err != nil {
+		t.Fatalf("start long bg job: %v", err)
+	}
+	if len(e.engineActiveBgJobsFor("sen-ravi", "t-bg")) == 0 {
+		t.Fatal("expected running bg job before cancel")
+	}
+	if _, err := e.Handle(context.Background(), Request{Op: "cancel", AgentID: "sen-ravi"}); err != nil {
+		t.Fatalf("cancel sen-ravi: %v", err)
+	}
+	if active := e.engineActiveBgJobsFor("sen-ravi", "t-bg"); len(active) != 0 {
+		t.Fatalf("expected 0 active bg jobs after cancel, got %+v", active)
+	}
+}
+
+// TestUltraIncomingPeerMessagesVisibleAndDeduplicated verifies:
+//   - Incoming delegation/steer peer messages are NOT swallowed in minimalistic view
+//     and show their full readable instructions (not truncated to 1 header line).
+//   - Outgoing "-> ..." peer lines remain collapsed in minimalistic view.
+//   - collabDeliverEnvelope does not double-record incoming peer lines, and legacy
+//     sessions containing "<- leader (delegate): ..." + "leader (delegate): ..." render once.
+func TestUltraIncomingPeerMessagesVisibleAndDeduplicated(t *testing.T) {
+	// 1. Verify collabDeliverEnvelope does not write a duplicate incoming "<- " line on recipient.
+	st := &State{
+		Agents: map[string]*Agent{
+			Leader: {ID: Leader, Name: Leader, Role: Leader, Status: "running"},
+			"s-ravi": {
+				ID:     "s-ravi",
+				Name:   "Ravi",
+				Role:   "senior",
+				Parent: Leader,
+				Status: "idle",
+			},
+		},
+	}
+	collabDeliverEnvelope(st, st.Agents[Leader], st.Agents["s-ravi"], "t-1", "delegate", "Use qwen3.5 0.8B model for pace.core benchmark.", "")
+	if len(st.Agents["s-ravi"].Transcript) != 0 {
+		t.Fatalf("expected recipient transcript to wait for workerClaimWork (no duplicate <- line), got %+v", st.Agents["s-ravi"].Transcript)
+	}
+	if len(st.Agents[Leader].Transcript) != 1 || !strings.HasPrefix(st.Agents[Leader].Transcript[0].Text, "-> Ravi (delegate):") {
+		t.Fatalf("expected sender transcript to record outgoing -> line, got %+v", st.Agents[Leader].Transcript)
+	}
+
+	// 2. Verify Senior minimalistic TUI view displays incoming peer messages prominently
+	//    with full body, deduplicates legacy "<- " + full pairs, and collapses outgoing "-> ".
+	baseAt := now() - 4000
+	snap := Snapshot{
+		Project: "/tmp/proj",
+		Agents: []Agent{
+			{ID: Leader, Name: Leader, Role: Leader, Status: "idle"},
+			{
+				ID:     "s-ravi",
+				Name:   "Ravi",
+				Role:   "senior",
+				Parent: Leader,
+				Status: "completed",
+				TaskID: "t-1",
+				Transcript: []Line{
+					// Legacy double-entry pair: should render ONLY once with full body.
+					{Kind: "peer", Text: "<- leader (delegate): [Delegation from leader] Use qwen3.5 0.8B...", At: baseAt},
+					{Kind: "peer", Text: "leader (delegate): [Delegation from leader to Ravi]\nInstructions:\nUse qwen3.5 0.8B model for pace.core work and verify outputs.", At: baseAt + 10},
+					{Kind: "thinking", Text: "for 1.1s\nChecking pace.core", At: baseAt + 200},
+					{Kind: "tool", Text: `bash("ls"): exit_code: 0`, At: baseAt + 400},
+					{Kind: "peer", Text: "-> leader (handoff): Done with benchmark", At: baseAt + 500},
+					{Kind: "assistant", Text: "Benchmark finished cleanly.", At: baseAt + 600},
+				},
+			},
+		},
+	}
+
+	ui := newUltraTUI(func(_ context.Context, _ Request) (Snapshot, error) { return snap, nil })
+	ctx := termui.NewTestContext(120, 24)
+	ui.OnResize(120, 24, ctx)
+	ui.applySnapshot(snap, false, ctx)
+	_ = ctx.DrainCommitted()
+
+	ui.switchAgent("s-ravi", ctx)
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+
+	if count := strings.Count(committed, "⇄ peer"); count != 1 {
+		t.Fatalf("expected exactly 1 visible incoming peer block (deduplicated legacy pair, outgoing collapsed), got %d:\n%s", count, committed)
+	}
+	for _, want := range []string{
+		"leader (delegate)",
+		"Use qwen3.5 0.8B model for pace.core work",
+		"▸ Thought 1 time, Tool call 1 time, 1 peer msg",
+		"Benchmark finished cleanly.",
+	} {
+		if !strings.Contains(committed, want) {
+			t.Fatalf("expected %q in Senior minimalistic transcript:\n%s", want, committed)
+		}
+	}
+	if strings.Contains(committed, "<- leader (delegate)") {
+		t.Fatalf("expected legacy duplicate '<- ' line to be suppressed:\n%s", committed)
+	}
+}

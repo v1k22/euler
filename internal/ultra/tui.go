@@ -758,8 +758,9 @@ func (m *ultraTUI) resetAndRenderActive(ctx *termui.Context) {
 }
 
 func (m *ultraTUI) commitTranscriptLine(ag Agent, ln Line, ctx *termui.Context) {
-	showDivider := ln.Kind == "user" && m.userTurns > 0
-	if ln.Kind == "user" {
+	isTurnStart := ln.Kind == "user" || (ag.ID != Leader && tuiIsIncomingPeerLine(ln))
+	showDivider := isTurnStart && m.userTurns > 0
+	if isTurnStart {
 		m.userTurns++
 	}
 	rendered := m.renderTranscriptLine(ag, ln, showDivider)

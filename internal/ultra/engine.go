@@ -11,8 +11,18 @@ import (
 	"sync"
 	"time"
 
+	"euler/internal/bgjob"
 	"euler/internal/llm"
 )
+
+type ultraBgJobMeta struct {
+	jobID   string
+	agentID string
+	taskID  string
+	command string
+	pid     int
+	logPath string
+}
 
 const engineDefaultCompactTokens = 128_000
 
@@ -33,6 +43,11 @@ type Engine struct {
 
 	live  livePreview
 	edits editReservations
+
+	bgMu       sync.Mutex
+	bgMgr      *bgjob.Manager
+	bgJobs     map[string]ultraBgJobMeta
+	bgWatching bool
 
 	// Optional hooks used by unit tests to isolate worker logic from tool schemas.
 	workerSystemFn  func(Agent) string
@@ -75,6 +90,8 @@ func NewEngine(store *Store, policy Policy, planner Planner, cwd string) (*Engin
 		engineCtx:         ctx,
 		engineCancel:      cancel,
 		engineDefaultPath: canonCwd,
+		bgMgr:             bgjob.NewManager(""),
+		bgJobs:            make(map[string]ultraBgJobMeta),
 	}
 	if aware, ok := planner.(plannerUsageAware); ok {
 		aware.SetUsageHook(e.engineRecordUsage)
@@ -148,6 +165,7 @@ func NewEngine(store *Store, policy Policy, planner Planner, cwd string) (*Engin
 		_ = e.Close()
 		return nil, fmt.Errorf("ultra engine: recover jobs: %w", err)
 	}
+	e.engineStartBgWatcher()
 	return e, nil
 }
 
@@ -172,8 +190,198 @@ func (e *Engine) Close() error {
 		cancel()
 	}
 	e.engineWG.Wait()
+
+	e.bgMu.Lock()
+	bgMgr := e.bgMgr
+	e.bgJobs = nil
+	e.bgMu.Unlock()
+	if bgMgr != nil {
+		bgMgr.Close()
+	}
+
 	e.live.clearAll()
 	return nil
+}
+
+func (e *Engine) engineStartBgWatcher() {
+	e.bgMu.Lock()
+	if e.bgWatching || e.bgMgr == nil {
+		e.bgMu.Unlock()
+		return
+	}
+	e.bgWatching = true
+	mgr := e.bgMgr
+	e.bgMu.Unlock()
+
+	e.engineWG.Add(1)
+	go func() {
+		defer e.engineWG.Done()
+		for {
+			select {
+			case <-e.engineCtx.Done():
+				return
+			case job := <-mgr.CompletedCh():
+				e.engineHandleBgJobDone(job)
+			}
+		}
+	}()
+}
+
+func (e *Engine) engineStartBgJob(agentID, taskID, workDir, command string) (bgjob.Job, error) {
+	if e == nil {
+		return bgjob.Job{}, errors.New("ultra engine is nil")
+	}
+	e.bgMu.Lock()
+	if e.bgMgr == nil {
+		e.bgMgr = bgjob.NewManager("")
+	}
+	if e.bgJobs == nil {
+		e.bgJobs = make(map[string]ultraBgJobMeta)
+	}
+	mgr := e.bgMgr
+	needWatch := !e.bgWatching && e.engineCtx != nil
+	e.bgMu.Unlock()
+
+	if needWatch {
+		e.engineStartBgWatcher()
+	}
+
+	job, err := mgr.StartWithOptions(command, bgjob.StartOptions{
+		Dir: workDir,
+		Env: shellChildEnv(),
+	})
+	if err != nil {
+		return bgjob.Job{}, err
+	}
+
+	e.bgMu.Lock()
+	if e.bgJobs == nil {
+		e.bgJobs = make(map[string]ultraBgJobMeta)
+	}
+	e.bgJobs[job.ID] = ultraBgJobMeta{
+		jobID:   job.ID,
+		agentID: agentID,
+		taskID:  taskID,
+		command: command,
+		pid:     job.PID,
+		logPath: job.LogPath,
+	}
+	e.bgMu.Unlock()
+	return job, nil
+}
+
+func (e *Engine) engineHandleBgJobDone(job bgjob.Job) {
+	if e == nil || e.store == nil {
+		return
+	}
+	e.bgMu.Lock()
+	meta, ok := e.bgJobs[job.ID]
+	if ok {
+		delete(e.bgJobs, job.ID)
+	}
+	e.bgMu.Unlock()
+	if !ok || strings.TrimSpace(meta.agentID) == "" {
+		return
+	}
+
+	ts := now()
+	shouldWake := false
+	_ = e.store.Update(func(st *State) error {
+		engineEnsureStateMaps(st)
+		ag := st.Agents[meta.agentID]
+		if ag == nil || ag.Status == "cancelled" || ag.Status == "failed" {
+			return nil
+		}
+		if meta.taskID != "" && ag.TaskID != "" && ag.TaskID != meta.taskID {
+			return nil
+		}
+		env := Envelope{
+			ID:     newID(),
+			From:   "background",
+			To:     ag.ID,
+			TaskID: meta.taskID,
+			Kind:   "bg_done",
+			Text:   fmt.Sprintf("Background bash command finished:\n\n%s", job.FormatResultForLLM()),
+			At:     ts,
+		}
+		ag.Inbox = append(ag.Inbox, env)
+		st.Messages = append(st.Messages, env)
+
+		switch ag.Status {
+		case "waiting_peer", "idle", "completed":
+			ag.Status = "queued"
+			ag.Updated = ts
+			if meta.taskID != "" {
+				if t := st.Tasks[meta.taskID]; t != nil && t.Owner == ag.ID && t.Status == "waiting_peer" {
+					t.Status = "running"
+				}
+			}
+			shouldWake = true
+		case "running", "queued", "waiting_resource":
+			ag.Updated = ts
+			shouldWake = true
+		default:
+			// paused / waiting_user / recovery: durably queued without waking.
+		}
+		return nil
+	})
+
+	if shouldWake {
+		collabWake(e, meta.agentID)
+	}
+}
+
+func (e *Engine) engineActiveBgJobsFor(agentID, taskID string) []ultraBgJobMeta {
+	if e == nil || strings.TrimSpace(agentID) == "" {
+		return nil
+	}
+	e.bgMu.Lock()
+	defer e.bgMu.Unlock()
+	var out []ultraBgJobMeta
+	for _, meta := range e.bgJobs {
+		if meta.agentID != agentID {
+			continue
+		}
+		if taskID != "" && meta.taskID != "" && meta.taskID != taskID {
+			continue
+		}
+		out = append(out, meta)
+	}
+	slices.SortFunc(out, func(a, b ultraBgJobMeta) int {
+		return strings.Compare(a.jobID, b.jobID)
+	})
+	return out
+}
+
+func (e *Engine) engineKillBgJobsFor(agentID string) {
+	if e == nil || strings.TrimSpace(agentID) == "" {
+		return
+	}
+	e.bgMu.Lock()
+	mgr := e.bgMgr
+	var killIDs []string
+	for id, meta := range e.bgJobs {
+		if meta.agentID == agentID {
+			killIDs = append(killIDs, id)
+			delete(e.bgJobs, id)
+		}
+	}
+	e.bgMu.Unlock()
+
+	if mgr == nil {
+		return
+	}
+	for _, id := range killIDs {
+		mgr.Kill(id)
+	}
+}
+
+func (e *Engine) engineRestoreStatusFor(st *State, a *Agent) (string, bool) {
+	next, wake := engineRestoreStatus(st, a)
+	if next == "idle" && !wake && len(e.engineActiveBgJobsFor(a.ID, a.TaskID)) > 0 {
+		return "waiting_peer", false
+	}
+	return next, wake
 }
 
 // Handle processes a single control-plane request and returns a fresh Snapshot.
@@ -782,7 +990,7 @@ func (e *Engine) engineHandleResume(req Request) (Snapshot, error) {
 				return fmt.Errorf("ultra engine: agent %q has a retained recovery lease; reconcile or cancel before resuming", a.ID)
 			}
 
-			nextStatus, wake := engineRestoreStatus(st, a)
+			nextStatus, wake := e.engineRestoreStatusFor(st, a)
 			a.Status = nextStatus
 			a.Updated = ts
 			a.Transcript = append(a.Transcript, Line{
@@ -886,6 +1094,7 @@ func (e *Engine) engineHandleCancel(req Request) (Snapshot, error) {
 	// and release leases cleanly before we sweep any remaining stale leases.
 	for _, id := range cancelledIDs {
 		e.live.clear(id)
+		e.engineKillBgJobsFor(id)
 	}
 	globalLeaseHub.broadcast(e.store)
 	waitBudget := shellKillGrace + 500*time.Millisecond

@@ -104,7 +104,12 @@ func (e *Engine) execute(ctx context.Context, a Agent, call llm.ToolCall) (resul
 		if strings.TrimSpace(args.Command) == "" {
 			return "", false, errors.New("bash command is required")
 		}
-		out, err := collabShell(e, ctx, fresh, args.Command)
+		if args.Background {
+			out, err := e.shellBackground(ctx, fresh, args.Command)
+			return out, false, err
+		}
+		runCtx := withShellTimeoutOverride(ctx, args.TimeoutSeconds)
+		out, err := collabShell(e, runCtx, fresh, args.Command)
 		return out, false, err
 
 	case toolNameDelegate:
@@ -219,13 +224,21 @@ func toolDefBash() llm.Tool {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        toolNameBash,
-			Description: "Execute a bash command inside your bound workspace checkout (and host if configured). Subject to task validation, workspace lease checks, and READONLY enforcement.",
+			Description: "Execute a bash command inside your bound workspace checkout (and host if configured). Set background: true for long-running commands (builds, benchmarks, monitors) — returns immediately with a job_id and log_file, keeps you steerable while running, and automatically wakes you with the exit code and output when finished. Optionally set timeout_seconds for foreground commands (default 300; set 0 for no timeout).",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"command": map[string]any{
 						"type":        "string",
 						"description": "The bash command to execute.",
+					},
+					"background": map[string]any{
+						"type":        "boolean",
+						"description": "Optional (default false). Set true to run asynchronously in the background and return immediately with job_id, pid, and log_file; you will be automatically woken up when it finishes so you stay steerable while it runs.",
+					},
+					"timeout_seconds": map[string]any{
+						"type":        "integer",
+						"description": "Optional timeout in seconds for foreground commands (default 300). Set to 0 for no timeout (runs until completion or cancellation). For long-running tasks, prefer background: true.",
 					},
 				},
 				"required": []string{"command"},

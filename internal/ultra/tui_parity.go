@@ -492,10 +492,52 @@ func (s tuiInnerRunStats) formatSummary(liveNow int64) string {
 	return summary
 }
 
-func tuiIsMinimalisticInnerKind(kind string) bool {
-	switch kind {
-	case "thinking", "tool", "peer", "status":
+// tuiIsIncomingPeerLine reports whether ln is an incoming peer message
+// (delegation, steer, peer request, handoff, or background completion) rather
+// than an outgoing "-> ..." send record.
+func tuiIsIncomingPeerLine(ln Line) bool {
+	if ln.Kind != "peer" {
+		return false
+	}
+	trimmed := strings.TrimSpace(ln.Text)
+	return trimmed != "" && !strings.HasPrefix(trimmed, "-> ")
+}
+
+// tuiIsRedundantLegacyIncomingPeer suppresses duplicate truncated "<- sender (kind): ..."
+// lines from older persisted sessions when immediately followed by the full
+// workerClaimWork "sender (kind): ..." entry for the same message.
+func tuiIsRedundantLegacyIncomingPeer(lines []Line, idx int) bool {
+	if idx < 0 || idx+1 >= len(lines) {
+		return false
+	}
+	cur := lines[idx]
+	next := lines[idx+1]
+	if cur.Kind != "peer" || next.Kind != "peer" {
+		return false
+	}
+	curText := strings.TrimSpace(cur.Text)
+	if !strings.HasPrefix(curText, "<- ") {
+		return false
+	}
+	stripped := strings.TrimSpace(strings.TrimPrefix(curText, "<- "))
+	nextText := strings.TrimSpace(next.Text)
+	curColon := strings.Index(stripped, ":")
+	nextColon := strings.Index(nextText, ":")
+	if curColon <= 0 || nextColon <= 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(stripped[:curColon]), strings.TrimSpace(nextText[:nextColon]))
+}
+
+func tuiIsMinimalisticInnerLine(ln Line) bool {
+	switch ln.Kind {
+	case "thinking", "tool", "status":
 		return true
+	case "peer":
+		// Keep incoming peer prompts/delegations/steers visible even in minimalistic
+		// view so users can verify what instructions an agent received; only collapse
+		// outgoing "-> ..." send lines into the compact inner-run summary.
+		return strings.HasPrefix(strings.TrimSpace(ln.Text), "-> ")
 	default:
 		return false
 	}
@@ -503,16 +545,19 @@ func tuiIsMinimalisticInnerKind(kind string) bool {
 
 // commitTranscriptSlice renders lines according to the effective view mode for ag:
 //   - "expanded": full thinking blocks, tool outputs, and peer bodies
-//   - "default": compact 1-line thinking/tool/status/peer headers + full Markdown answers
-//   - "minimalistic": collapses contiguous inner-chain (thinking/tool/peer/status) runs
-//     into a single Classic-Euler-style summary line (holding the active trailing run
-//     for live spinner rendering while the agent is still running).
+//   - "default": compact 1-line thinking/tool/status headers + full incoming peer prompts & Markdown answers
+//   - "minimalistic": collapses contiguous inner-chain (thinking/tool/outgoing-peer/status) runs
+//     into a single Classic-Euler-style summary line while keeping incoming peer prompts visible
+//     (holding the active trailing run for live spinner rendering while the agent is still running).
 func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Context) {
 	if ctx == nil || len(lines) == 0 {
 		return
 	}
 	if m.effectiveViewMode(ag) != "minimalistic" {
-		for _, ln := range lines {
+		for i, ln := range lines {
+			if tuiIsRedundantLegacyIncomingPeer(lines, i) {
+				continue
+			}
 			m.commitTranscriptLine(ag, ln, ctx)
 		}
 		return
@@ -529,11 +574,14 @@ func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Con
 		run = tuiInnerRunStats{}
 	}
 
-	for _, ln := range lines {
+	for i, ln := range lines {
+		if tuiIsRedundantLegacyIncomingPeer(lines, i) {
+			continue
+		}
 		if m.shouldHideDelegationPlumbing(ag, ln.Kind, strings.TrimSpace(ln.Text)) {
 			continue
 		}
-		if tuiIsMinimalisticInnerKind(ln.Kind) {
+		if tuiIsMinimalisticInnerLine(ln) {
 			run.add(ln)
 			continue
 		}
@@ -559,7 +607,7 @@ func (m *ultraTUI) renderMinimalisticLiveLine(ag Agent) string {
 		if m.shouldHideDelegationPlumbing(ag, ln.Kind, strings.TrimSpace(ln.Text)) {
 			continue
 		}
-		if !tuiIsMinimalisticInnerKind(ln.Kind) {
+		if !tuiIsMinimalisticInnerLine(ln) {
 			break
 		}
 		run.add(ln)

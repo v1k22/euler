@@ -26,7 +26,9 @@ var (
 )
 
 type collabBashArgs struct {
-	Command string `json:"command"`
+	Command        string `json:"command"`
+	Background     bool   `json:"background,omitempty"`
+	TimeoutSeconds *int   `json:"timeout_seconds,omitempty"`
 }
 
 type collabDelegateLeaderArgs struct {
@@ -306,6 +308,21 @@ func (e *Engine) finish(a Agent, answer string) error {
 				return nil
 			}
 
+			if activeBGs := e.engineActiveBgJobsFor(cur.ID, cur.TaskID); len(activeBGs) > 0 {
+				if len(cur.Inbox) > 0 {
+					cur.Status = "queued"
+					wakeIDs = append(wakeIDs, cur.ID)
+				} else {
+					cur.Status = "waiting_peer"
+				}
+				labels := make([]string, 0, len(activeBGs))
+				for _, bg := range activeBGs {
+					labels = append(labels, bg.jobID)
+				}
+				collabAppendTranscript(cur, "status", fmt.Sprintf("Waiting for background command(s) before completion: %s", strings.Join(labels, ", ")), ts)
+				return nil
+			}
+
 			// Active Senior must not complete or hand off while any Junior handoff,
 			// child failure notice, or newly arrived inbox item remains unhandled.
 			if len(cur.Inbox) > 0 {
@@ -390,6 +407,21 @@ func (e *Engine) finish(a Agent, answer string) error {
 			var task *Task
 			if cur.TaskID != "" {
 				task = st.Tasks[cur.TaskID]
+			}
+
+			if activeBGs := e.engineActiveBgJobsFor(cur.ID, cur.TaskID); len(activeBGs) > 0 {
+				if len(cur.Inbox) > 0 {
+					cur.Status = "queued"
+					wakeIDs = append(wakeIDs, cur.ID)
+				} else {
+					cur.Status = "waiting_peer"
+				}
+				labels := make([]string, 0, len(activeBGs))
+				for _, bg := range activeBGs {
+					labels = append(labels, bg.jobID)
+				}
+				collabAppendTranscript(cur, "status", fmt.Sprintf("Waiting for background command(s) before completion: %s", strings.Join(labels, ", ")), ts)
+				return nil
 			}
 
 			wasAlreadyCompleted := cur.Status == "completed"
@@ -2270,7 +2302,6 @@ func collabDeliverActivePeerEnvelope(st *State, from, to *Agent, taskID, kind, t
 	st.Messages = append(st.Messages, env)
 
 	collabAppendTranscript(from, "peer", fmt.Sprintf("-> %s (%s): %s", instrDisplayName(*to), kind, instrOneLine(text, 160)), ts)
-	collabAppendTranscript(to, "peer", fmt.Sprintf("<- %s (%s): %s", instrDisplayName(*from), kind, instrOneLine(text, 160)), ts)
 
 	shouldWake := false
 	switch to.Status {
@@ -2363,7 +2394,6 @@ func collabDeliverEnvelope(st *State, from, to *Agent, taskID, kind, text, reply
 	st.Messages = append(st.Messages, env)
 
 	collabAppendTranscript(from, "peer", fmt.Sprintf("-> %s (%s): %s", instrDisplayName(*to), kind, instrOneLine(text, 160)), ts)
-	collabAppendTranscript(to, "peer", fmt.Sprintf("<- %s (%s): %s", instrDisplayName(*from), kind, instrOneLine(text, 160)), ts)
 
 	shouldWake := false
 	switch to.Status {

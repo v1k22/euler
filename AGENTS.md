@@ -242,8 +242,9 @@ Euler supports reusable `SKILL.md` skills (`agentskills.io` progressive-disclosu
 - Schema parameters:
   - `command` (required string): bash command to execute.
   - `background` (optional boolean, default `false`): when `true`, launches the command asynchronously in its own process group (`internal/bgjob`) and returns immediately with `job_id` (`bg-1`, ...), `pid`, and `log_file`.
-- Foreground execution runs via `bash -c <command>` with a `60s` timeout and output capped at `64KB` to protect memory and context limits.
-- **Automatic Background Wake-Up:** When background commands finish, Euler is automatically woken up with their exit code, duration, and output (batched into a single wake-up turn once Euler is idle, never disturbing an active thinking/output stream or open picker) so Euler can inspect and act on the result. In headless mode (`-p`), Euler waits for any background jobs it started, wakes automatically to act on them, and streams the final answer to `stdout`.
+  - `timeout_seconds` (optional integer, default `300`): AI-chosen foreground command timeout in seconds (`0` disables the timeout so commands run until completion or cancellation).
+- Foreground execution runs via `bash -c <command>` with the resolved timeout (default `300s`, `0` = no timeout) and output capped at `64KB` to protect memory and context limits.
+- **Automatic Background Wake-Up (Classic Euler & Euler Ultra):** When background commands finish, the owning agent (Classic Euler or Ultra Senior/Junior) is automatically woken up with exit code, duration, and output. In Ultra, running background jobs hold task completion in `waiting_peer` (keeping the agent instantaneously steerable by Leader or user while the command runs), inject `<active_background_jobs>` into ephemeral state on mid-wait steers, and terminate cleanly on agent cancel or daemon shutdown. In headless mode (`-p`), Euler waits for any background jobs it started, wakes automatically to act on them, and streams the final answer to `stdout`.
 - Tool output rendered in the TUI is capped at 24 lines per call for readability (full bounded output up to 64KB is still passed to the model).
 
 ### Session Chain & Steering Model

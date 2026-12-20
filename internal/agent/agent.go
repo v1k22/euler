@@ -535,7 +535,7 @@ func (a *Agent) RunTurnWithOptions(ctx context.Context, userPrompt string, event
 						Command:  args.Command,
 					}
 
-					res := tool.ExecuteBash(ctx, args.Command)
+					res := tool.ExecuteBashWithTimeout(ctx, args.Command, args.EffectiveTimeout())
 
 					events <- Event{
 						Type:     EventToolCallEnd,

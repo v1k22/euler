@@ -114,8 +114,16 @@ func (l *limitedBuffer) snapshot() (string, bool) {
 }
 
 type jobRecord struct {
-	job Job
-	cmd *exec.Cmd
+	job    Job
+	cmd    *exec.Cmd
+	doneCh chan struct{}
+	killed bool
+}
+
+// StartOptions configures working directory and environment for a background bash command.
+type StartOptions struct {
+	Dir string
+	Env []string
 }
 
 // Manager launches, tracks, and notifies completion of background bash jobs.
@@ -152,6 +160,12 @@ func (m *Manager) CompletedCh() <-chan Job {
 
 // Start launches command via `bash -c` in its own process group and returns immediately.
 func (m *Manager) Start(command string) (Job, error) {
+	return m.StartWithOptions(command, StartOptions{})
+}
+
+// StartWithOptions launches command via `bash -c` in its own process group with
+// optional working directory and environment overrides, returning immediately.
+func (m *Manager) StartWithOptions(command string, opts StartOptions) (Job, error) {
 	if strings.TrimSpace(command) == "" {
 		return Job{}, errors.New("background bash command is empty")
 	}
@@ -180,6 +194,12 @@ func (m *Manager) Start(command string) (Job, error) {
 	}
 
 	cmd := exec.Command("bash", "-c", command)
+	if strings.TrimSpace(opts.Dir) != "" {
+		cmd.Dir = opts.Dir
+	}
+	if opts.Env != nil {
+		cmd.Env = opts.Env
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	outBuf := &limitedBuffer{limit: MaxOutputBytes}
@@ -212,7 +232,8 @@ func (m *Manager) Start(command string) (Job, error) {
 			StartedAt: startedAt,
 			Status:    StatusRunning,
 		},
-		cmd: cmd,
+		cmd:    cmd,
+		doneCh: make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -224,6 +245,7 @@ func (m *Manager) Start(command string) (Job, error) {
 
 	go func() {
 		defer m.wg.Done()
+		defer close(rec.doneCh)
 		err := cmd.Wait()
 		finishedAt := time.Now()
 		if logFile != nil {
@@ -254,9 +276,13 @@ func (m *Manager) Start(command string) (Job, error) {
 		rec.job.Status = status
 		doneSnap := rec.job
 		closed := m.closed
+		killed := rec.killed
+		if killed {
+			rec.job.Notified = true
+		}
 		m.mu.Unlock()
 
-		if !closed {
+		if !closed && !killed {
 			select {
 			case m.completedCh <- doneSnap:
 			default:
@@ -265,6 +291,40 @@ func (m *Manager) Start(command string) (Job, error) {
 	}()
 
 	return snapshot, nil
+}
+
+// Kill terminates a single running background job's process group cleanly and
+// suppresses its completion notification. Returns true if the job existed and
+// was still running.
+func (m *Manager) Kill(id string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	rec := m.jobs[id]
+	if rec == nil || rec.job.Status != StatusRunning {
+		m.mu.Unlock()
+		return false
+	}
+	rec.killed = true
+	rec.job.Notified = true
+	pid := rec.job.PID
+	doneCh := rec.doneCh
+	m.mu.Unlock()
+
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		select {
+		case <-doneCh:
+		case <-time.After(500 * time.Millisecond):
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			select {
+			case <-doneCh:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}
+	return true
 }
 
 // Running returns snapshots of currently running background jobs ordered oldest-first.

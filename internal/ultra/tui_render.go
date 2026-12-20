@@ -16,7 +16,10 @@ import (
 	"euler/internal/theme"
 )
 
-const tuiMaxToolLines = 24
+const (
+	tuiMaxToolLines = 24
+	tuiMaxPeerLines = 16
+)
 
 var tuiSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
@@ -533,22 +536,72 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 		if trimmed == "" || m.shouldHideDelegationPlumbing(a, ln.Kind, trimmed) {
 			return ""
 		}
-		parts := strings.SplitN(trimmed, "\n", 2)
-		head := tuiOneLine(parts[0])
+		outgoing := strings.HasPrefix(trimmed, "-> ")
 		avail := cw - 9
 		if avail < 10 {
 			avail = 10
-		}
-		hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
-		if m.effectiveViewMode(a) != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
-			return tuiIndentBlock(hdr)
 		}
 		outW := cw - 2
 		if outW < 10 {
 			outW = 10
 		}
-		body := m.styles.peerBody.Width(outW).Render(tuiTruncateLines(strings.TrimRight(parts[1], "\n"), tuiMaxToolLines))
-		return tuiIndentBlock(hdr + "\n" + body)
+
+		if outgoing {
+			parts := strings.SplitN(trimmed, "\n", 2)
+			head := tuiOneLine(parts[0])
+			hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
+			if m.effectiveViewMode(a) != "expanded" || len(parts) == 1 || strings.TrimSpace(parts[1]) == "" {
+				return tuiIndentBlock(hdr)
+			}
+			body := m.styles.peerBody.Width(outW).Render(tuiTruncateLines(strings.TrimRight(parts[1], "\n"), tuiMaxToolLines))
+			return tuiIndentBlock(hdr + "\n" + body)
+		}
+
+		// Incoming peer message (delegation, steer, peer request, handoff, bg_done):
+		// keep short single-line notices compact on the header line; for multiline
+		// or longer messages, split "sender (kind): body" so header and full readable
+		// body show clearly across minimalistic, default, and expanded views.
+		head := ""
+		bodyText := ""
+		if !strings.Contains(trimmed, "\n") && runewidth.StringWidth(trimmed) <= avail {
+			head = trimmed
+		} else {
+			firstNL := strings.IndexByte(trimmed, '\n')
+			firstLine := trimmed
+			if firstNL >= 0 {
+				firstLine = trimmed[:firstNL]
+			}
+			if colonIdx := strings.Index(firstLine, ": "); colonIdx > 0 {
+				head = tuiOneLine(firstLine[:colonIdx])
+				bodyText = strings.TrimSpace(trimmed[colonIdx+2:])
+			} else {
+				parts := strings.SplitN(trimmed, "\n", 2)
+				head = tuiOneLine(parts[0])
+				if len(parts) == 2 {
+					bodyText = strings.TrimSpace(parts[1])
+				}
+			}
+		}
+		hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
+		block := hdr
+		if bodyText != "" {
+			maxLines := tuiMaxPeerLines
+			if m.effectiveViewMode(a) == "expanded" {
+				maxLines = tuiMaxToolLines
+			}
+			body := m.styles.peerBody.Width(outW).Render(tuiTruncateLines(strings.TrimRight(bodyText, "\n"), maxLines))
+			block = hdr + "\n" + body
+		}
+		rendered := tuiIndentBlock(block)
+		if showTurnDivider {
+			divW := cw * 30 / 100
+			if divW < 3 {
+				divW = 3
+			}
+			divider := tuiIndentBlock(m.styles.turnDivider.Render(strings.Repeat("─", divW)))
+			return divider + "\n" + rendered
+		}
+		return rendered
 
 	case "error":
 		return tuiIndentBlock(m.styles.errorBlock.Width(cw).Render("Error: " + strings.TrimSpace(text)))

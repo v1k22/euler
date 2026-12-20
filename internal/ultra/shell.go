@@ -28,13 +28,54 @@ const (
 
 // Test-overridable execution parameters (production defaults are bounded).
 var (
-	shellCommandTimeout  = 60 * time.Second
+	shellCommandTimeout  = 5 * time.Minute
 	shellRemoteWaitGrace = 5 * time.Second
 	shellKillGrace       = 500 * time.Millisecond
 	shellReapGrace       = 2 * time.Second
 	shellRemoteBinary    = "remote"
 	shellRemoteCmdFn     = shellBuildRemoteCommand
 )
+
+type shellTimeoutOverrideKey struct{}
+
+type shellTimeoutOverride struct {
+	duration time.Duration
+}
+
+// withShellTimeoutOverride attaches an optional AI-chosen foreground timeout
+// (in seconds) to ctx. A nil pointer leaves the default timeout intact; <= 0
+// disables the timeout so the command runs until completion or cancellation.
+func withShellTimeoutOverride(ctx context.Context, timeoutSeconds *int) context.Context {
+	if timeoutSeconds == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dur := time.Duration(*timeoutSeconds) * time.Second
+	if dur < 0 {
+		dur = 0
+	}
+	return context.WithValue(ctx, shellTimeoutOverrideKey{}, shellTimeoutOverride{duration: dur})
+}
+
+// shellResolveTimeout returns the effective foreground timeout duration and
+// whether a timeout is enforced. When enabled is false, no artificial timeout
+// is imposed (command runs until completion or ctx cancellation).
+func shellResolveTimeout(ctx context.Context) (time.Duration, bool) {
+	if ctx != nil {
+		if ov, ok := ctx.Value(shellTimeoutOverrideKey{}).(shellTimeoutOverride); ok {
+			if ov.duration <= 0 {
+				return 0, false
+			}
+			return ov.duration, true
+		}
+	}
+	if shellCommandTimeout <= 0 {
+		return 0, false
+	}
+	return shellCommandTimeout, true
+}
 
 // shellLimitedBuffer captures output up to a strict byte limit.
 type shellLimitedBuffer struct {
@@ -120,9 +161,10 @@ func shellWrapRemoteWorkdir(remotePath, command string) string {
 }
 
 func shellEffectiveTimeout(ctx context.Context) time.Duration {
-	timeout := shellCommandTimeout
-	if timeout <= 0 {
-		timeout = time.Second
+	timeout, enabled := shellResolveTimeout(ctx)
+	if !enabled {
+		// The remote CLI requires a positive numeric timeout argument.
+		timeout = 24 * time.Hour
 	}
 	if ctx != nil {
 		if deadline, ok := ctx.Deadline(); ok {
@@ -304,6 +346,36 @@ func (e *Engine) shell(ctx context.Context, a Agent, command string) (string, er
 		return "", errors.New("ultra shell: engine store is nil")
 	}
 	return shellExecute(ctx, e.store, e.policy, a, command)
+}
+
+// shellBackground validates the agent/task/workspace binding and launches a
+// local bash command asynchronously via internal/bgjob.Manager. It returns
+// immediately with job_id, pid, and log_file, and the engine automatically
+// wakes the agent with the job's exit code and output upon completion.
+func (e *Engine) shellBackground(ctx context.Context, a Agent, command string) (string, error) {
+	if e == nil || e.store == nil {
+		return "", errors.New("ultra shell: engine store is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	target, err := shellValidateContext(e.store, e.policy, a, command)
+	if err != nil {
+		return "", err
+	}
+	if target.host != "" {
+		return "", fmt.Errorf("ultra shell: background: true is supported for local bash commands (host %q uses synchronous remote exec; invoke ssh/remote CLI from local bash for background execution)", target.host)
+	}
+	if err := bindCheckout(e.store, target.agentID); err != nil {
+		return "", err
+	}
+	job, err := e.engineStartBgJob(target.agentID, target.taskID, target.workDir, command)
+	if err != nil {
+		return "", err
+	}
+	return job.FormatStartForLLM(), nil
 }
 
 type shellValidatedTarget struct {
@@ -794,8 +866,13 @@ func shellWaitAndRelinquishLocal(
 		return "", err
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, shellCommandTimeout)
-	defer cancel()
+	timeout, hasTimeout := shellResolveTimeout(ctx)
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if hasTimeout {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	waitCh := make(chan error, 1)
 	go func() {
@@ -811,7 +888,7 @@ func shellWaitAndRelinquishLocal(
 	select {
 	case waitErr = <-waitCh:
 	case <-runCtx.Done():
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		if hasTimeout && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			timedOut = true
 		} else {
 			canceled = true
@@ -841,7 +918,7 @@ func shellWaitAndRelinquishLocal(
 
 	if timedOut {
 		formatted := shellFormatOutput(124, output, truncated, true)
-		return formatted, fmt.Errorf("ultra shell: command timed out after %s: %w", shellCommandTimeout, context.DeadlineExceeded)
+		return formatted, fmt.Errorf("ultra shell: command timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 	if canceled {
 		formatted := shellFormatOutput(130, output, truncated, false)

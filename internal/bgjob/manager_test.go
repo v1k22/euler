@@ -62,3 +62,45 @@ func TestManagerStartCompleteAndDrainBatch(t *testing.T) {
 		t.Fatalf("expected 0 unnotified jobs on second drain, got %d", len(again))
 	}
 }
+
+func TestManagerStartWithOptionsAndKill(t *testing.T) {
+	workDir := t.TempDir()
+	mgr := NewManager(t.TempDir())
+	defer mgr.Close()
+
+	job, err := mgr.StartWithOptions(`pwd && echo "$TEST_BG_VAR"`, StartOptions{
+		Dir: workDir,
+		Env: []string{"PATH=/usr/bin:/bin", "TEST_BG_VAR=custom-ok"},
+	})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	select {
+	case done := <-mgr.CompletedCh():
+		if done.ID != job.ID || done.ExitCode != 0 {
+			t.Fatalf("unexpected completion: %+v", done)
+		}
+		if !strings.Contains(done.Output, workDir) || !strings.Contains(done.Output, "custom-ok") {
+			t.Fatalf("expected workDir & custom env in output, got: %q", done.Output)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartWithOptions job")
+	}
+
+	// Kill terminates a running process group cleanly and suppresses completion notification.
+	longJob, err := mgr.StartWithOptions("sleep 30", StartOptions{Dir: workDir})
+	if err != nil {
+		t.Fatalf("start longJob: %v", err)
+	}
+	if !mgr.Kill(longJob.ID) {
+		t.Fatalf("expected Kill(%s) to return true", longJob.ID)
+	}
+	if mgr.HasRunning() {
+		t.Fatal("expected no running jobs after Kill")
+	}
+	select {
+	case extra := <-mgr.CompletedCh():
+		t.Fatalf("killed job should not emit completion notification, got: %+v", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

@@ -15,7 +15,7 @@ import (
 
 const (
 	BashToolName   = "bash"
-	DefaultTimeout = 60 * time.Second
+	DefaultTimeout = 5 * time.Minute
 	MaxOutputBytes = 64 * 1024
 )
 
@@ -25,7 +25,7 @@ func BashDefinition() llm.Tool {
 		Type: "function",
 		Function: llm.ToolFunction{
 			Name:        BashToolName,
-			Description: "Execute a bash command in the current working directory and return its combined stdout/stderr and exit code. Set background: true to run long-running commands asynchronously in the background; you will be automatically woken up with the exit code and output when it finishes.",
+			Description: "Execute a bash command in the current working directory and return its combined stdout/stderr and exit code. Set background: true to run long-running commands asynchronously in the background (you will be automatically woken up with exit code and output when it finishes). Optionally set timeout_seconds for foreground commands (default 300; set 0 for no timeout).",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -37,6 +37,10 @@ func BashDefinition() llm.Tool {
 						"type":        "boolean",
 						"description": "Optional (default false). Set true to start the command in the background and return immediately with a job ID; Euler will automatically wake up and report the outcome when it completes.",
 					},
+					"timeout_seconds": map[string]any{
+						"type":        "integer",
+						"description": "Optional timeout in seconds for foreground commands (default 300). Set to 0 for no timeout (runs until completion or cancellation). For long-running tasks, prefer background: true.",
+					},
 				},
 				"required": []string{"command"},
 			},
@@ -46,8 +50,22 @@ func BashDefinition() llm.Tool {
 
 // BashArgs holds parsed arguments for a bash tool call.
 type BashArgs struct {
-	Command    string `json:"command"`
-	Background bool   `json:"background,omitempty"`
+	Command        string `json:"command"`
+	Background     bool   `json:"background,omitempty"`
+	TimeoutSeconds *int   `json:"timeout_seconds,omitempty"`
+}
+
+// EffectiveTimeout returns the resolved foreground timeout duration.
+// When TimeoutSeconds is nil, DefaultTimeout is returned.
+// When TimeoutSeconds is <= 0, 0 is returned (no timeout).
+func (a BashArgs) EffectiveTimeout() time.Duration {
+	if a.TimeoutSeconds == nil {
+		return DefaultTimeout
+	}
+	if *a.TimeoutSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(*a.TimeoutSeconds) * time.Second
 }
 
 // ParseBashInput extracts command and background mode from a tool call's JSON arguments.
@@ -121,11 +139,22 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return origLen, nil
 }
 
-// ExecuteBash runs a command using `bash -c` with a timeout and bounded output capture.
+// ExecuteBash runs a command using `bash -c` with DefaultTimeout and bounded output capture.
 func ExecuteBash(ctx context.Context, command string) BashResult {
+	return ExecuteBashWithTimeout(ctx, command, DefaultTimeout)
+}
+
+// ExecuteBashWithTimeout runs a command using `bash -c` with an optional timeout
+// (<= 0 disables the timeout so the command runs until completion or ctx cancellation)
+// and bounded output capture.
+func ExecuteBashWithTimeout(ctx context.Context, command string, timeout time.Duration) BashResult {
 	start := time.Now()
-	runCtx, cancel := context.WithTimeout(ctx, DefaultTimeout)
-	defer cancel()
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	cmd := exec.CommandContext(runCtx, "bash", "-c", command)
 	out := &limitedBuffer{limit: MaxOutputBytes}
@@ -144,7 +173,7 @@ func ExecuteBash(ctx context.Context, command string) BashResult {
 	}
 
 	if err != nil {
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if timeout > 0 && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			res.TimedOut = true
 			res.ExitCode = 124
 		} else if exitErr, ok := err.(*exec.ExitError); ok {
