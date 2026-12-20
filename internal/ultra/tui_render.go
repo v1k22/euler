@@ -428,7 +428,7 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 
 	case "tool":
 		trimmed := strings.TrimSpace(text)
-		if trimmed == "" {
+		if trimmed == "" || m.shouldHideDelegationPlumbing(a, ln.Kind, trimmed) {
 			return ""
 		}
 		parts := strings.SplitN(trimmed, "\n", 2)
@@ -450,7 +450,7 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 
 	case "peer":
 		trimmed := strings.TrimSpace(text)
-		if trimmed == "" {
+		if trimmed == "" || m.shouldHideDelegationPlumbing(a, ln.Kind, trimmed) {
 			return ""
 		}
 		parts := strings.SplitN(trimmed, "\n", 2)
@@ -478,6 +478,26 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 			return ""
 		}
 		return tuiIndentBlock(m.styles.noticeBlock.Width(cw).Render("• " + strings.TrimSpace(text)))
+	}
+}
+
+// shouldHideDelegationPlumbing suppresses internal delegation protocol lines on
+// Leader in default view so launching an agent reads as Leader's single natural
+// human acknowledgement (while /views expanded still shows all raw plumbing).
+func (m *ultraTUI) shouldHideDelegationPlumbing(a Agent, kind, text string) bool {
+	if m.viewMode == "expanded" {
+		return false
+	}
+	if a.ID != Leader && a.Role != Leader {
+		return false
+	}
+	switch kind {
+	case "peer":
+		return strings.HasPrefix(text, "-> ") && strings.Contains(text, "(delegate")
+	case "tool":
+		return strings.HasPrefix(text, "delegate:") || strings.HasPrefix(text, "delegate(")
+	default:
+		return false
 	}
 }
 

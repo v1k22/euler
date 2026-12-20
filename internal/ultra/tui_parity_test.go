@@ -298,3 +298,57 @@ func TestUltraTUISkillsProjectContextAndImportSetting(t *testing.T) {
 		t.Fatalf("timed out waiting for /skills remote-ops prompt request")
 	}
 }
+
+func TestUltraLeaderDelegationConciseAndToolArgLabels(t *testing.T) {
+	// 1. Parallel memory_search calls carry their query in the formatted tool line.
+	l1 := workerFormatToolLine("memory_search", `{"query":"pace.core"}`, "No matching shared memories found.")
+	l2 := workerFormatToolLine("memory_search", `{"query":"local-dev"}`, "No matching shared memories found.")
+	if l1 != `memory_search("pace.core"): No matching shared memories found.` {
+		t.Fatalf("unexpected formatted memory_search line 1: %q", l1)
+	}
+	if l1 == l2 {
+		t.Fatalf("expected distinct tool lines for different queries, got %q", l1)
+	}
+
+	// 2. Leader default view hides raw delegation peer/tool plumbing so only the human 1-liner renders;
+	//    /views expanded reveals them for inspection.
+	t.Setenv("EULER_SETTINGS_FILE", filepath.Join(t.TempDir(), "settings.json"))
+	t.Setenv("EULER_THEMES_DIR", filepath.Join(t.TempDir(), "themes"))
+	t.Setenv("EULER_SKILLS_DIR", filepath.Join(t.TempDir(), "skills"))
+
+	snap := Snapshot{
+		Project: t.TempDir(),
+		Agents: []Agent{{
+			ID:     Leader,
+			Name:   Leader,
+			Role:   Leader,
+			Status: "idle",
+			Model:  "opencode-go/deepseek-v4.1-flash",
+			Effort: "high",
+			Transcript: []Line{
+				{Kind: "user", Text: "check pace.core on local-dev", At: 1},
+				{Kind: "peer", Text: "-> Ravi (delegate): [Delegation | From: leader] Task: t1", At: 2},
+				{Kind: "tool", Text: `delegate("Ravi"): Launched Group t1 -> Senior Ravi`, At: 3},
+				{Kind: "assistant", Text: "Ravi is working on it.", At: 4},
+			},
+		}},
+	}
+	ui := newUltraTUI(func(_ context.Context, _ Request) (Snapshot, error) { return snap, nil })
+	ctx := termui.NewTestContext(110, 24)
+	ui.OnResize(110, 24, ctx)
+	ui.applySnapshot(snap, false, ctx)
+
+	defaultOut := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(defaultOut, "Ravi is working on it.") {
+		t.Fatalf("expected human launch acknowledgement in default view:\n%s", defaultOut)
+	}
+	if strings.Contains(defaultOut, "Launched Group") || strings.Contains(defaultOut, "[Delegation |") {
+		t.Fatalf("expected raw delegation plumbing hidden on leader default view:\n%s", defaultOut)
+	}
+
+	ui.dispatchSlashCommand("/views expanded", ctx)
+	expandedOut := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(expandedOut, "Launched Group") || !strings.Contains(expandedOut, "[Delegation |") {
+		t.Fatalf("expected raw delegation plumbing visible in expanded view:\n%s", expandedOut)
+	}
+}

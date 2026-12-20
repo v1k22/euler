@@ -423,6 +423,9 @@ func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Con
 	}
 
 	for _, ln := range lines {
+		if m.shouldHideDelegationPlumbing(ag, ln.Kind, strings.TrimSpace(ln.Text)) {
+			continue
+		}
 		switch ln.Kind {
 		case "status":
 			statusCount++

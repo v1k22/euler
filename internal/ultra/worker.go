@@ -457,7 +457,7 @@ func (e *Engine) workerHandleToolExchange(runCtx context.Context, id string, rep
 		})
 		toolLines = append(toolLines, Line{
 			Kind: "tool",
-			Text: workerFormatToolLine(call.Function.Name, res),
+			Text: workerFormatToolLine(call.Function.Name, call.Function.Arguments, res),
 			At:   ts,
 		})
 
@@ -862,7 +862,7 @@ func workerFormatPeerTranscript(env Envelope) string {
 	return fmt.Sprintf("%s: %s", from, env.Text)
 }
 
-func workerFormatToolLine(name, result string) string {
+func workerFormatToolLine(name, argsJSON, result string) string {
 	const maxLen = 200
 	s := strings.TrimSpace(result)
 	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
@@ -874,10 +874,60 @@ func workerFormatToolLine(name, result string) string {
 	if name == "" {
 		name = "tool"
 	}
-	if s == "" {
-		return name
+	label := name
+	if argHint := workerToolArgSummary(name, argsJSON); argHint != "" {
+		label = fmt.Sprintf("%s(%s)", name, argHint)
 	}
-	return fmt.Sprintf("%s: %s", name, s)
+	if s == "" {
+		return label
+	}
+	return fmt.Sprintf("%s: %s", label, s)
+}
+
+func workerToolArgSummary(name, argsJSON string) string {
+	argsJSON = strings.TrimSpace(argsJSON)
+	if argsJSON == "" || !strings.HasPrefix(argsJSON, "{") {
+		return ""
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &fields); err != nil {
+		return ""
+	}
+	pick := func(keys ...string) string {
+		for _, k := range keys {
+			if raw, ok := fields[k]; ok {
+				if str, ok := raw.(string); ok {
+					str = strings.Join(strings.Fields(strings.TrimSpace(str)), " ")
+					if str != "" {
+						const maxArg = 60
+						if len(str) > maxArg {
+							str = str[:maxArg] + "…"
+						}
+						return fmt.Sprintf("%q", str)
+					}
+				}
+			}
+		}
+		return ""
+	}
+	switch name {
+	case "memory_search":
+		return pick("query", "kind", "scope")
+	case "bash":
+		return pick("command")
+	case "send_peer":
+		return pick("to")
+	case "board_read":
+		return pick("ref", "kind", "task_id")
+	case "board_publish":
+		return pick("ref", "kind")
+	case "memory_publish":
+		return pick("kind")
+	case "delegate":
+		return pick("senior", "junior", "name", "title")
+	default:
+		return ""
+	}
 }
 
 func workerEstimateTokens(history []llm.Message) int {
