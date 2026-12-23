@@ -185,7 +185,7 @@ echo "list go files" | ./euler -p -
         ├── session_ui.go      # Session auto-save, bottom borderless /resume picker, and scrollback restoration
         ├── app.go             # Euler TUI controller (uiMode state machine, live streaming + scrollback commits)
         └── app_test.go        # View, scrollback commit, /model, /effort, /views, /resume, /q, auto-suggest, and Markdown tests
-    └── ultra/                 # Opt-in Euler Ultra multi-agent runtime (`euler ultra`, developed on branch `feature/ultra`)
+    └── ultra/                 # Opt-in Euler Ultra multi-agent runtime (`euler ultra`)
         ├── contract.go        # Core domain types: Agent, Thread, Question, Group, BoardEntry, Lease, Job, Snapshot
         ├── store.go           # Atomic transactional bbolt persistence (`~/.euler/ultra/ultra.db`)
         ├── daemon.go          # Private Unix-socket daemon (`0700`/`0600`) & client RPC transport
@@ -356,7 +356,7 @@ EULER_LIVE_TEST=1 go test -v ./internal/agent -run TestLiveDeepSeekEndToEnd
 
 ## Euler Ultra (opt-in)
 
-Euler Ultra (`euler ultra`) is Euler's opt-in multi-agent runtime developed directly in this repository on branch **`feature/ultra`** (single repo, no separate worktree — `main` stays clean for Classic Euler, and default Euler TUI, headless `-p`, provider, and session behavior are preserved verbatim). See [ARCHITECTURE.md](ARCHITECTURE.md), [doc/design.md](doc/design.md) (Decisions 027–029), and [doc/ultra-testing.md](doc/ultra-testing.md).
+Euler Ultra (`euler ultra`) is Euler's opt-in multi-agent runtime living directly on **`main`** alongside Classic Euler (single repo, no separate worktree — default Classic Euler TUI, headless `-p`, provider, and session behavior are preserved verbatim). See [ARCHITECTURE.md](ARCHITECTURE.md), [doc/design.md](doc/design.md) (Decisions 027–029), and [doc/ultra-testing.md](doc/ultra-testing.md).
 
 ### Architecture & Invariants
 - **Daemon & Storage:** `euler ultra` starts or reconnects to a private Unix-socket daemon storing transactional `bbolt` state in `~/.euler/ultra` (override: `EULER_ULTRA_DIR`). Never commit local policy, runtime databases, user transcripts, test credentials, or model output.
