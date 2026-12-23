@@ -543,38 +543,47 @@ func tuiIsMinimalisticInnerLine(ln Line) bool {
 	}
 }
 
-// commitTranscriptSlice renders lines according to the effective view mode for ag:
+// commitTranscriptSlice renders lines[startIdx:] incrementally according to the
+// effective view mode for ag without resetting the screen:
 //   - "expanded": full thinking blocks, tool outputs, and peer bodies
 //   - "default": compact 1-line thinking/tool/status headers + full incoming peer prompts & Markdown answers
 //   - "minimalistic": collapses contiguous inner-chain (thinking/tool/outgoing-peer/status) runs
-//     into a single Classic-Euler-style summary line while keeping incoming peer prompts visible
-//     (holding the active trailing run for live spinner rendering while the agent is still running).
-func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Context) {
-	if ctx == nil || len(lines) == 0 {
+//     into a single Classic-Euler-style summary line via m.minPendingRun while keeping incoming
+//     peer prompts visible (holding the active trailing run for live spinner rendering while the
+//     agent is still running, and flushing it incrementally once a non-inner line arrives or the
+//     agent stops running).
+func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, startIdx int, ctx *termui.Context) {
+	if ctx == nil {
 		return
 	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if startIdx > len(lines) {
+		startIdx = len(lines)
+	}
 	if m.effectiveViewMode(ag) != "minimalistic" {
-		for i, ln := range lines {
+		for i := startIdx; i < len(lines); i++ {
 			if tuiIsRedundantLegacyIncomingPeer(lines, i) {
 				continue
 			}
-			m.commitTranscriptLine(ag, ln, ctx)
+			m.commitTranscriptLine(ag, lines[i], ctx)
 		}
 		return
 	}
 
-	var run tuiInnerRunStats
 	flushRun := func() {
-		if run.empty() {
+		if m.minPendingRun.empty() {
 			return
 		}
-		summary := tuiIndentBlock(m.styles.headerMeta.Render("▸ " + run.formatSummary(0)))
+		summary := tuiIndentBlock(m.styles.headerMeta.Render("▸ " + m.minPendingRun.formatSummary(0)))
 		ctx.Commit(summary + "\n")
 		m.lastLineKind = "status"
-		run = tuiInnerRunStats{}
+		m.minPendingRun = tuiInnerRunStats{}
 	}
 
-	for i, ln := range lines {
+	for i := startIdx; i < len(lines); i++ {
+		ln := lines[i]
 		if tuiIsRedundantLegacyIncomingPeer(lines, i) {
 			continue
 		}
@@ -582,7 +591,7 @@ func (m *ultraTUI) commitTranscriptSlice(ag Agent, lines []Line, ctx *termui.Con
 			continue
 		}
 		if tuiIsMinimalisticInnerLine(ln) {
-			run.add(ln)
+			m.minPendingRun.add(ln)
 			continue
 		}
 		flushRun()

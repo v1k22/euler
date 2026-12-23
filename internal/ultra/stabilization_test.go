@@ -950,3 +950,92 @@ func TestUltraHandoffVisibleSetting(t *testing.T) {
 		t.Fatalf("expected handoff collapsed back to 1-line after toggling false:\n%s", collapsedAgain)
 	}
 }
+
+// TestUltraMinimalisticUpdatesNeverResetScreen verifies that incremental updates
+// on a Senior/Junior in minimalistic view (new thinking/tool/status lines,
+// final assistant answer, and running -> waiting_peer/completed transitions)
+// NEVER trigger ctx.ResetScreen(), eliminating terminal flickering.
+func TestUltraMinimalisticUpdatesNeverResetScreen(t *testing.T) {
+	baseAt := now() - 3000
+	snap := Snapshot{
+		Project: "/tmp/proj",
+		Agents: []Agent{
+			{ID: Leader, Name: Leader, Role: Leader, Status: "idle"},
+			{
+				ID:           "s-ravi",
+				Name:         "Ravi",
+				Role:         "senior",
+				Parent:       Leader,
+				Status:       "running",
+				LiveActivity: "Thinking: (checking logs)",
+				Transcript: []Line{
+					{Kind: "peer", Text: "leader (delegate): Check test-ui status", At: baseAt},
+					{Kind: "thinking", Text: "for 1.0s\nStep 1", At: baseAt + 200},
+				},
+			},
+		},
+	}
+
+	ui := newUltraTUI(func(_ context.Context, _ Request) (Snapshot, error) { return snap, nil })
+	ctx := termui.NewTestContext(120, 24)
+	ui.OnResize(120, 24, ctx)
+	ui.applySnapshot(snap, false, ctx)
+	ui.switchAgent("s-ravi", ctx)
+	_ = ctx.DrainCommitted()
+	_ = ctx.TakeResetScreen() // clear initial switchAgent reset
+
+	// 1. New tool + thinking lines arrive while Ravi is still running -> ZERO ResetScreen, ZERO commits.
+	snap.Agents[1].Transcript = append(snap.Agents[1].Transcript,
+		Line{Kind: "tool", Text: `bash("docker ps"): exit_code: 0`, At: baseAt + 600},
+		Line{Kind: "thinking", Text: "for 1.5s\nStep 2", At: baseAt + 1200},
+	)
+	snap.Agents[1].LiveActivity = `Bash: (curl localhost)`
+	ui.applySnapshot(snap, false, ctx)
+	if ctx.TakeResetScreen() {
+		t.Fatal("incremental inner-chain update in minimalistic view must NOT call ResetScreen (causes flicker)")
+	}
+	if commits := ctx.DrainCommitted(); len(commits) != 0 {
+		t.Fatalf("expected 0 scrollback commits while inner-chain run stays live, got %v", commits)
+	}
+	liveView := xansi.Strip(ui.View())
+	if !strings.Contains(liveView, "Thought 2 times, Tool call 1 time") {
+		t.Fatalf("expected live spinner line to reflect updated counts:\n%s", liveView)
+	}
+
+	// 2. Final answer arrives and status becomes completed -> flushes single ▸ summary + answer, ZERO ResetScreen.
+	snap.Agents[1].Status = "completed"
+	snap.Agents[1].LiveActivity = ""
+	snap.Agents[1].Transcript = append(snap.Agents[1].Transcript,
+		Line{Kind: "assistant", Text: "All containers healthy.", At: baseAt + 2000},
+	)
+	ui.applySnapshot(snap, false, ctx)
+	if ctx.TakeResetScreen() {
+		t.Fatal("completing turn in minimalistic view must NOT call ResetScreen (causes flicker)")
+	}
+	committed := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(committed, "▸ Thought 2 times, Tool call 1 time") || !strings.Contains(committed, "All containers healthy.") {
+		t.Fatalf("expected incremental flush of ▸ summary + assistant answer:\n%s", committed)
+	}
+
+	// 3. New turn starts running, accumulates a tool call, then transitions to waiting_peer with no new lines ->
+	//    flushes ▸ summary cleanly with ZERO ResetScreen.
+	snap.Agents[1].Status = "running"
+	snap.Agents[1].Transcript = append(snap.Agents[1].Transcript,
+		Line{Kind: "tool", Text: `bash("bg start"): exit_code: 0`, At: baseAt + 2500},
+	)
+	ui.applySnapshot(snap, false, ctx)
+	if ctx.TakeResetScreen() {
+		t.Fatal("new turn inner-chain append must NOT call ResetScreen")
+	}
+	_ = ctx.DrainCommitted()
+
+	snap.Agents[1].Status = "waiting_peer"
+	ui.applySnapshot(snap, false, ctx)
+	if ctx.TakeResetScreen() {
+		t.Fatal("running -> waiting_peer transition must NOT call ResetScreen")
+	}
+	waitCommitted := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(waitCommitted, "▸ Tool call 1 time") {
+		t.Fatalf("expected trailing inner run flushed on running -> waiting_peer:\n%s", waitCommitted)
+	}
+}

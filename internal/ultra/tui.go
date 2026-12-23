@@ -235,6 +235,7 @@ type ultraTUI struct {
 	modelScroll     int
 	settingsIdx     int
 	settingsDraft   settings.Settings
+	minPendingRun   tuiInnerRunStats
 	renderedRunning bool
 
 	width       int
@@ -730,15 +731,12 @@ func (m *ultraTUI) syncActiveTranscript(ctx *termui.Context) {
 		return
 	}
 	if tuiLinesHavePrefix(ag.Transcript, m.renderedLines) {
-		isMin := m.effectiveViewMode(ag) == "minimalistic"
 		isRunning := tuiDefaultStatus(ag.Status) == "running"
-		if isMin && (len(ag.Transcript) > len(m.renderedLines) || m.renderedRunning != isRunning) {
-			m.resetAndRenderActive(ctx)
-			return
+		if len(ag.Transcript) > len(m.renderedLines) || m.renderedRunning != isRunning {
+			m.commitTranscriptSlice(ag, ag.Transcript, len(m.renderedLines), ctx)
+			m.renderedLines = slices.Clone(ag.Transcript)
+			m.renderedRunning = isRunning
 		}
-		m.commitTranscriptSlice(ag, ag.Transcript[len(m.renderedLines):], ctx)
-		m.renderedLines = slices.Clone(ag.Transcript)
-		m.renderedRunning = isRunning
 		return
 	}
 	m.resetAndRenderActive(ctx)
@@ -751,6 +749,7 @@ func (m *ultraTUI) resetAndRenderActive(ctx *termui.Context) {
 	ctx.ResetScreen()
 	m.renderedAgent = m.activeAgent
 	m.renderedLines = nil
+	m.minPendingRun = tuiInnerRunStats{}
 	m.userTurns = 0
 	m.lastLineKind = ""
 
@@ -758,7 +757,7 @@ func (m *ultraTUI) resetAndRenderActive(ctx *termui.Context) {
 	ctx.Commit(m.renderStartupHeader(ag, m.taskForAgent(ag)) + "\n")
 
 	if liveAg, ok := m.agentByID(m.activeAgent); ok {
-		m.commitTranscriptSlice(liveAg, liveAg.Transcript, ctx)
+		m.commitTranscriptSlice(liveAg, liveAg.Transcript, 0, ctx)
 		m.renderedLines = slices.Clone(liveAg.Transcript)
 		m.renderedRunning = tuiDefaultStatus(liveAg.Status) == "running"
 		if len(liveAg.Transcript) == 0 && m.activeAgent != Leader && !m.renderedRunning {
