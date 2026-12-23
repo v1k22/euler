@@ -147,7 +147,7 @@ echo "list go files" | ./euler -p -
     │   ├── store.go           # Atomic JSON-per-session persistence (save, load, prefix match, list)
     │   └── store_test.go      # Unit tests for session store persistence and sorting
     ├── settings/
-    │   ├── settings.go        # Atomic JSON user settings in ~/.euler/settings.json (`default_model`, `theme`, `auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`, `import-skills`)
+    │   ├── settings.go        # Atomic JSON user settings in ~/.euler/settings.json (`default_model`, `theme`, `auto-compact`, `auto-compaction-context`, `view_mode`, `enhanced-steps`, `enhanced-model`, `import-skills`, `handoff-visible`)
     │   └── settings_test.go   # Unit tests for settings defaults, save/load, view mode, enhanced settings, and parsing
     ├── theme/
     │   ├── theme.go           # Editable ~/.euler/themes/*.json loader, adaptive/fixed ColorSpec, & built-ins (`default`, `plain`, dark/light superhero themes)

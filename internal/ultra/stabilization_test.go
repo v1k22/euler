@@ -866,3 +866,87 @@ func TestUltraIncomingPeerMessagesVisibleAndDeduplicated(t *testing.T) {
 		t.Fatalf("expected legacy duplicate '<- ' line to be suppressed:\n%s", committed)
 	}
 }
+
+// TestUltraHandoffVisibleSetting verifies `/settings handoff-visible true|false`
+// (and `/setting` alias + interactive `/settings` picker):
+//   - Defaults to false: incoming handoff renders ONLY the single `⇄ peer · Nova (handoff)` line.
+//   - Setting true via `/setting handoff-visible true` persists and immediately re-renders the full handoff body.
+//   - Setting false via `/settings handoff-visible false` collapses back to the single `⇄ peer` line.
+func TestUltraHandoffVisibleSetting(t *testing.T) {
+	t.Setenv("EULER_SETTINGS_FILE", filepath.Join(t.TempDir(), "settings.json"))
+
+	baseAt := now() - 2000
+	snap := Snapshot{
+		Project: "/tmp/proj",
+		Agents: []Agent{
+			{
+				ID:     Leader,
+				Name:   Leader,
+				Role:   Leader,
+				Status: "idle",
+				Transcript: []Line{
+					{Kind: "user", Text: "List tested models ready for review", At: baseAt},
+					{
+						Kind: "peer",
+						Text: "e0c062a3757e1856 (handoff): [Group Completion Handoff | Senior: Nova (id=e0c062a3757e1856) | Status: completed]\nConsolidated Report:\n2 models are ready for review (req-00001, req-00002).",
+						At:   baseAt + 500,
+					},
+					{Kind: "assistant", Text: "Two models are ready for review.", At: baseAt + 800},
+				},
+			},
+			{
+				ID:     "e0c062a3757e1856",
+				Name:   "Nova",
+				Role:   "senior",
+				Parent: Leader,
+				Status: "completed",
+			},
+		},
+	}
+
+	ui := newUltraTUI(func(_ context.Context, _ Request) (Snapshot, error) { return snap, nil })
+	ctx := termui.NewTestContext(120, 24)
+	ui.OnResize(120, 24, ctx)
+	ui.applySnapshot(snap, false, ctx)
+
+	// 1. Default handoff-visible=false: ONLY single `⇄ peer · Nova (handoff)` line, no body dump!
+	if ui.userSettings.HandoffVisible {
+		t.Fatal("expected default HandoffVisible=false")
+	}
+	initial := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(initial, "⇄ peer · Nova (handoff)") {
+		t.Fatalf("expected 1-line incoming handoff header '⇄ peer · Nova (handoff)':\n%s", initial)
+	}
+	if strings.Contains(initial, "Group Completion Handoff") || strings.Contains(initial, "Consolidated Report") {
+		t.Fatalf("expected handoff body hidden when handoff-visible=false:\n%s", initial)
+	}
+
+	// 2. `/setting handoff-visible true` enables full body, persists, and re-renders immediately.
+	ui.dispatchSlashCommand("/setting handoff-visible true", ctx)
+	if !ui.userSettings.HandoffVisible {
+		t.Fatal("expected HandoffVisible=true after /setting handoff-visible true")
+	}
+	expanded := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(expanded, "Group Completion Handoff") || !strings.Contains(expanded, "req-00001") {
+		t.Fatalf("expected full handoff body when handoff-visible=true:\n%s", expanded)
+	}
+
+	// 3. Interactive `/settings` picker opens, toggles row 0 (handoff-visible) back to false, and Enter saves.
+	ui.dispatchSlashCommand("/settings", ctx)
+	if ui.mode != tuiModeSettingsPicker {
+		t.Fatalf("expected /settings to open interactive settings picker, got mode=%v", ui.mode)
+	}
+	pickerView := xansi.Strip(ui.View())
+	if !strings.Contains(pickerView, "handoff-visible") || !strings.Contains(pickerView, "[true]") {
+		t.Fatalf("expected settings picker to display handoff-visible [true]:\n%s", pickerView)
+	}
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyRight}, ctx)
+	ui.OnKey(termui.KeyEvent{Type: termui.KeyEnter}, ctx)
+	if ui.mode != tuiModePrompt || ui.userSettings.HandoffVisible {
+		t.Fatalf("expected toggle+Enter to set HandoffVisible=false, mode=%v val=%v", ui.mode, ui.userSettings.HandoffVisible)
+	}
+	collapsedAgain := xansi.Strip(strings.Join(ctx.DrainCommitted(), "\n"))
+	if !strings.Contains(collapsedAgain, "⇄ peer · Nova (handoff)") || strings.Contains(collapsedAgain, "Consolidated Report") {
+		t.Fatalf("expected handoff collapsed back to 1-line after toggling false:\n%s", collapsedAgain)
+	}
+}

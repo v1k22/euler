@@ -561,28 +561,39 @@ func (m *ultraTUI) renderTranscriptLine(a Agent, ln Line, showTurnDivider bool) 
 		// keep short single-line notices compact on the header line; for multiline
 		// or longer messages, split "sender (kind): body" so header and full readable
 		// body show clearly across minimalistic, default, and expanded views.
+		// Incoming handoff messages collapse to a single `⇄ peer` line by default
+		// unless `/settings handoff-visible true` is enabled.
 		head := ""
 		bodyText := ""
-		if !strings.Contains(trimmed, "\n") && runewidth.StringWidth(trimmed) <= avail {
-			head = trimmed
+		firstNL := strings.IndexByte(trimmed, '\n')
+		firstLine := trimmed
+		if firstNL >= 0 {
+			firstLine = trimmed[:firstNL]
+		}
+		if colonIdx := strings.Index(firstLine, ": "); colonIdx > 0 {
+			head = tuiOneLine(firstLine[:colonIdx])
+			bodyText = strings.TrimSpace(trimmed[colonIdx+2:])
 		} else {
-			firstNL := strings.IndexByte(trimmed, '\n')
-			firstLine := trimmed
-			if firstNL >= 0 {
-				firstLine = trimmed[:firstNL]
-			}
-			if colonIdx := strings.Index(firstLine, ": "); colonIdx > 0 {
-				head = tuiOneLine(firstLine[:colonIdx])
-				bodyText = strings.TrimSpace(trimmed[colonIdx+2:])
-			} else {
-				parts := strings.SplitN(trimmed, "\n", 2)
-				head = tuiOneLine(parts[0])
-				if len(parts) == 2 {
-					bodyText = strings.TrimSpace(parts[1])
-				}
+			parts := strings.SplitN(trimmed, "\n", 2)
+			head = tuiOneLine(parts[0])
+			if len(parts) == 2 {
+				bodyText = strings.TrimSpace(parts[1])
 			}
 		}
-		hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(head, avail))
+
+		isHandoff := tuiIsIncomingHandoffHeader(head)
+		displayHead := m.formatIncomingPeerHeader(head)
+		if isHandoff && !m.userSettings.HandoffVisible {
+			hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(displayHead, avail))
+			return tuiIndentBlock(hdr)
+		}
+
+		if !strings.Contains(trimmed, "\n") && runewidth.StringWidth(trimmed) <= avail {
+			hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(trimmed, avail))
+			return tuiIndentBlock(hdr)
+		}
+
+		hdr := m.styles.peerHeader.Render("⇄ peer") + m.styles.headerMeta.Render(" · "+tuiTruncateCols(displayHead, avail))
 		block := hdr
 		if bodyText != "" {
 			maxLines := tuiMaxPeerLines
@@ -632,6 +643,33 @@ func (m *ultraTUI) shouldHideDelegationPlumbing(a Agent, kind, text string) bool
 	default:
 		return false
 	}
+}
+
+// tuiIsIncomingHandoffHeader reports whether a parsed incoming peer header
+// (e.g. "e0c062a3757e1856 (handoff)" or "Nova (handoff)") represents a handoff.
+func tuiIsIncomingHandoffHeader(head string) bool {
+	lower := strings.ToLower(strings.TrimSpace(head))
+	return strings.HasSuffix(lower, "(handoff)")
+}
+
+// formatIncomingPeerHeader resolves raw agent IDs in incoming peer headers
+// (e.g. "e0c062a3757e1856 (handoff)") into their friendly agent label ("Nova (handoff)")
+// when present in the current snapshot.
+func (m *ultraTUI) formatIncomingPeerHeader(head string) string {
+	trimmed := strings.TrimSpace(head)
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.Index(trimmed, " ("); idx > 0 {
+		rawID := strings.TrimSpace(trimmed[:idx])
+		if ag, ok := m.agentByID(rawID); ok {
+			lbl := tuiAgentLabel(ag)
+			if lbl != "" && lbl != rawID {
+				return lbl + trimmed[idx:]
+			}
+		}
+	}
+	return trimmed
 }
 
 func (m *ultraTUI) renderNotice(text string) string {

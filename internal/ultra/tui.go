@@ -45,6 +45,7 @@ const (
 	tuiModeEffortPicker
 	tuiModeThemePicker
 	tuiModeModelPicker
+	tuiModeSettingsPicker
 )
 
 type tuiPollResultMsg struct {
@@ -117,6 +118,12 @@ var tuiSlashCommands = []tuiSlashCommand{
 		aliases:     []string{"/themes"},
 		usage:       "[name]",
 		description: "List or switch Euler color theme",
+	},
+	{
+		name:        "/settings",
+		aliases:     []string{"/setting"},
+		usage:       "[handoff-visible|import-skills|themes [value]]",
+		description: "Configure Ultra settings (handoff visibility, skills import, themes)",
 	},
 	{
 		name:        "/project",
@@ -226,6 +233,8 @@ type ultraTUI struct {
 	modelQuery      string
 	modelIdx        int
 	modelScroll     int
+	settingsIdx     int
+	settingsDraft   settings.Settings
 	renderedRunning bool
 
 	width       int
@@ -487,6 +496,10 @@ func (m *ultraTUI) OnKey(ev termui.KeyEvent, ctx *termui.Context) {
 	}
 	if m.mode == tuiModeModelPicker {
 		m.handleModelPickerKey(ev, ctx)
+		return
+	}
+	if m.mode == tuiModeSettingsPicker {
+		m.handleSettingsPickerKey(ev, ctx)
 		return
 	}
 
@@ -1059,6 +1072,9 @@ func (m *ultraTUI) dispatchSlashCommand(raw string, ctx *termui.Context) {
 	case "/theme":
 		m.handleThemeCommand(rest, ctx)
 
+	case "/settings":
+		m.handleSettingsCommand(rest, ctx)
+
 	case "/project":
 		if rest == "" {
 			proj := m.snap.Project
@@ -1537,6 +1553,10 @@ func (m *ultraTUI) View() string {
 		}
 	} else if m.mode == tuiModeModelPicker {
 		if picker := m.renderModelPicker(); picker != "" {
+			below = append(below, picker)
+		}
+	} else if m.mode == tuiModeSettingsPicker {
+		if picker := m.renderSettingsPicker(); picker != "" {
 			below = append(below, picker)
 		}
 	} else if m.mode == tuiModeAgentPicker {

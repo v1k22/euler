@@ -59,9 +59,13 @@ type Settings struct {
 	// Theme selects the active TUI color theme name (built-in "default" / "batman",
 	// or any ~/.euler/themes/<name>.json file).
 	Theme string `json:"theme,omitempty"`
+
+	// HandoffVisible controls whether Euler Ultra prints full incoming handoff
+	// message bodies in peer blocks (default false: compact 1-line `⇄ peer` only).
+	HandoffVisible bool `json:"handoff_visible"`
 }
 
-// Default returns Euler's default settings (auto-compact: true, 500K, view: default, enhanced: 5 steps / deepseek-flash, import-skills: false, theme: default).
+// Default returns Euler's default settings (auto-compact: true, 500K, view: default, enhanced: 5 steps / deepseek-flash, import-skills: false, theme: default, handoff-visible: false).
 func Default() Settings {
 	return Settings{
 		AutoCompact:       true,
@@ -71,6 +75,7 @@ func Default() Settings {
 		EnhancedModel:     DefaultEnhancedModel,
 		ImportSkills:      false,
 		Theme:             DefaultThemeName,
+		HandoffVisible:    false,
 	}
 }
 
@@ -164,6 +169,7 @@ func (s *Store) Load() (Settings, error) {
 		ImportSkills      *bool   `json:"import_skills"`
 		DefaultModel      *string `json:"default_model"`
 		Theme             *string `json:"theme"`
+		HandoffVisible    *bool   `json:"handoff_visible"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfg, fmt.Errorf("decode settings: %w", err)
@@ -201,6 +207,9 @@ func (s *Store) Load() (Settings, error) {
 	}
 	if raw.Theme != nil && strings.TrimSpace(*raw.Theme) != "" {
 		cfg.Theme = strings.ToLower(strings.TrimSpace(*raw.Theme))
+	}
+	if raw.HandoffVisible != nil {
+		cfg.HandoffVisible = *raw.HandoffVisible
 	}
 	return cfg, nil
 }

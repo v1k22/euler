@@ -17,7 +17,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 		t.Fatalf("Load default: %v", err)
 	}
 	if !cfg.AutoCompact || cfg.AutoCompactTokens != 500_000 || cfg.ViewMode != DefaultViewMode ||
-		cfg.EnhancedSteps != DefaultEnhancedSteps || cfg.EnhancedModel != DefaultEnhancedModel || cfg.ImportSkills {
+		cfg.EnhancedSteps != DefaultEnhancedSteps || cfg.EnhancedModel != DefaultEnhancedModel || cfg.ImportSkills || cfg.HandoffVisible {
 		t.Fatalf("default settings = %+v", cfg)
 	}
 
@@ -28,6 +28,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 	cfg.EnhancedSteps = 3
 	cfg.EnhancedModel = "deepseek-v4-pro"
 	cfg.ImportSkills = true
+	cfg.HandoffVisible = true
 	cfg.DefaultModel = "opencode-go/claude-haiku-5-5"
 	cfg.Theme = "batman"
 	if err := store.Save(cfg); err != nil {
@@ -38,7 +39,7 @@ func TestStoreDefaultsSaveLoadAndParse(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	if reloaded.AutoCompact || reloaded.AutoCompactTokens != 300_000 || reloaded.ViewMode != "expanded" ||
-		reloaded.EnhancedSteps != 3 || reloaded.EnhancedModel != "deepseek-v4-pro" || !reloaded.ImportSkills ||
+		reloaded.EnhancedSteps != 3 || reloaded.EnhancedModel != "deepseek-v4-pro" || !reloaded.ImportSkills || !reloaded.HandoffVisible ||
 		reloaded.DefaultModel != "opencode-go/claude-haiku-5-5" || reloaded.Theme != "batman" {
 		t.Fatalf("reloaded = %+v", reloaded)
 	}

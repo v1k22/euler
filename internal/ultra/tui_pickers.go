@@ -2,6 +2,7 @@ package ultra
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -340,5 +341,229 @@ func (m *ultraTUI) renderModelPicker() string {
 		lines = append(lines, rowStyle.Render(cursor+idText+m.styles.headerMeta.Render(meta)))
 	}
 	lines = append(lines, rowStyle.Render("   "+m.styles.headerMeta.Render(fmt.Sprintf("%d/%d · ↑/↓ select · type to search · Enter apply · Esc back", m.modelIdx+1, len(filtered)))))
+	return strings.Join(lines, "\n")
+}
+
+// --- Interactive /settings picker & shorthand handler ---
+
+const (
+	ultraSettingHandoffVisibleKey = "handoff-visible"
+	ultraSettingImportSkillsKey   = "import-skills"
+	ultraSettingThemesKey         = "themes"
+)
+
+type ultraSettingItem struct {
+	key         string
+	description string
+	formatValue func(s settings.Settings) string
+	cycle       func(m *ultraTUI, s *settings.Settings, delta int)
+	opensThemes bool
+}
+
+var ultraSettingItems = []ultraSettingItem{
+	{
+		key:         ultraSettingHandoffVisibleKey,
+		description: "Show full handoff message body in peer blocks (false = compact 1-line ⇄ peer only)",
+		formatValue: func(s settings.Settings) string {
+			return strconv.FormatBool(s.HandoffVisible)
+		},
+		cycle: func(_ *ultraTUI, s *settings.Settings, _ int) {
+			s.HandoffVisible = !s.HandoffVisible
+		},
+	},
+	{
+		key:         ultraSettingImportSkillsKey,
+		description: "Import skills from other harnesses (Pi, Claude, Codex, OpenCode, AGY); false = ~/.euler/skills only",
+		formatValue: func(s settings.Settings) string {
+			return strconv.FormatBool(s.ImportSkills)
+		},
+		cycle: func(_ *ultraTUI, s *settings.Settings, _ int) {
+			s.ImportSkills = !s.ImportSkills
+		},
+	},
+	{
+		key:         ultraSettingThemesKey,
+		description: "Color themes (Enter to open list; edit JSON files in ~/.euler/themes/)",
+		opensThemes: true,
+		formatValue: func(s settings.Settings) string {
+			return theme.NormalizeName(s.Theme) + " ▸"
+		},
+		cycle: func(_ *ultraTUI, s *settings.Settings, delta int) {
+			dir, _ := theme.DefaultDir()
+			if dir != "" {
+				_ = theme.EnsureBuiltinFiles(dir)
+			}
+			list := theme.List(dir)
+			if len(list) == 0 {
+				s.Theme = theme.DefaultName
+				return
+			}
+			cur := theme.NormalizeName(s.Theme)
+			idx := 0
+			for i, info := range list {
+				if info.Name == cur {
+					idx = i
+					break
+				}
+			}
+			next := (idx + delta + len(list)) % len(list)
+			s.Theme = list[next].Name
+		},
+	},
+}
+
+func (m *ultraTUI) openSettingsPicker() {
+	m.settingsDraft = m.userSettings
+	m.settingsIdx = 0
+	m.mode = tuiModeSettingsPicker
+	m.slashDismissed = true
+	m.input.Blur()
+}
+
+func (m *ultraTUI) handleSettingsCommand(rest string, ctx *termui.Context) {
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		m.openSettingsPicker()
+		return
+	}
+
+	key := strings.ToLower(strings.TrimSpace(fields[0]))
+	if len(fields) == 1 && (key == ultraSettingThemesKey || key == "theme") {
+		m.openThemePicker()
+		return
+	}
+
+	if len(fields) >= 2 {
+		rawVal := fields[1]
+		draft := m.userSettings
+		switch key {
+		case ultraSettingHandoffVisibleKey:
+			b, err := settings.ParseBool(rawVal)
+			if err != nil {
+				if ctx != nil {
+					ctx.Commit(m.renderError(err.Error()) + "\n")
+				}
+				return
+			}
+			draft.HandoffVisible = b
+			m.applyUltraSettings(draft, ctx)
+			return
+
+		case ultraSettingImportSkillsKey:
+			b, err := settings.ParseBool(rawVal)
+			if err != nil {
+				if ctx != nil {
+					ctx.Commit(m.renderError(err.Error()) + "\n")
+				}
+				return
+			}
+			draft.ImportSkills = b
+			m.applyUltraSettings(draft, ctx)
+			return
+
+		case ultraSettingThemesKey, "theme":
+			m.handleThemeCommand(rawVal, ctx)
+			return
+		}
+	}
+
+	if ctx != nil {
+		ctx.Commit(m.renderError(fmt.Sprintf("usage: /settings | /settings %s <true|false> | /settings %s <true|false> | /settings %s [name]",
+			ultraSettingHandoffVisibleKey, ultraSettingImportSkillsKey, ultraSettingThemesKey)) + "\n")
+	}
+}
+
+func (m *ultraTUI) handleSettingsPickerKey(ev termui.KeyEvent, ctx *termui.Context) {
+	n := len(ultraSettingItems)
+	if n == 0 {
+		m.closeSliderPicker()
+		return
+	}
+	switch ev.Type {
+	case termui.KeyEsc:
+		m.closeSliderPicker()
+	case termui.KeyUp, termui.KeyCtrlP:
+		m.settingsIdx = (m.settingsIdx - 1 + n) % n
+	case termui.KeyDown, termui.KeyCtrlN:
+		m.settingsIdx = (m.settingsIdx + 1) % n
+	case termui.KeyLeft:
+		ultraSettingItems[m.settingsIdx].cycle(m, &m.settingsDraft, -1)
+	case termui.KeyRight, termui.KeyTab:
+		ultraSettingItems[m.settingsIdx].cycle(m, &m.settingsDraft, +1)
+	case termui.KeyRune:
+		switch ev.Rune {
+		case 'k', 'K':
+			m.settingsIdx = (m.settingsIdx - 1 + n) % n
+		case 'j', 'J':
+			m.settingsIdx = (m.settingsIdx + 1) % n
+		case 'h', 'H':
+			ultraSettingItems[m.settingsIdx].cycle(m, &m.settingsDraft, -1)
+		case 'l', 'L', ' ':
+			ultraSettingItems[m.settingsIdx].cycle(m, &m.settingsDraft, +1)
+		}
+	case termui.KeyEnter:
+		if ultraSettingItems[m.settingsIdx].opensThemes {
+			m.openThemePicker()
+			return
+		}
+		draft := m.settingsDraft
+		m.closeSliderPicker()
+		m.applyUltraSettings(draft, ctx)
+	}
+}
+
+func (m *ultraTUI) applyUltraSettings(draft settings.Settings, ctx *termui.Context) {
+	prev := m.userSettings
+	draft.Theme = theme.NormalizeName(draft.Theme)
+	m.userSettings = draft
+	if m.settingsStore != nil {
+		_ = m.settingsStore.Save(draft)
+	}
+
+	if draft.Theme != "" && !strings.EqualFold(draft.Theme, theme.NormalizeName(prev.Theme)) {
+		loaded := tuiLoadActiveTheme(draft.Theme)
+		m.applyTheme(loaded, ctx)
+	} else if draft.HandoffVisible != prev.HandoffVisible || draft.ImportSkills != prev.ImportSkills {
+		if ctx != nil {
+			m.resetAndRenderActive(ctx)
+		}
+	}
+
+	if ctx != nil {
+		ctx.Commit(m.renderNotice(fmt.Sprintf("Settings saved (handoff-visible: %v · import-skills: %v · theme: %s)",
+			draft.HandoffVisible, draft.ImportSkills, theme.NormalizeName(draft.Theme))) + "\n")
+	}
+}
+
+func (m *ultraTUI) renderSettingsPicker() string {
+	rowStyle := lipgloss.NewStyle().MaxWidth(m.width)
+	lines := []string{
+		rowStyle.Render(" " + m.styles.headerTitle.Render("Settings") + "  " + m.styles.headerMeta.Render("(saved to ~/.euler/settings.json)")),
+	}
+
+	maxKey := 0
+	for _, it := range ultraSettingItems {
+		if len(it.key) > maxKey {
+			maxKey = len(it.key)
+		}
+	}
+	keyCol := max(maxKey+2, 18)
+
+	for i, it := range ultraSettingItems {
+		cursor := "   "
+		keyText := it.key
+		valText := "[" + it.formatValue(m.settingsDraft) + "]"
+		if i == m.settingsIdx {
+			cursor = " " + m.styles.userPrefix.Render("❯ ")
+			keyText = m.styles.pickerSelected.Render(keyText)
+			valText = m.styles.userPrefix.Render(valText)
+		} else {
+			valText = m.styles.headerMeta.Render(valText)
+		}
+		pad := strings.Repeat(" ", max(keyCol-len(it.key), 1))
+		desc := "  " + m.styles.headerMeta.Render(it.description)
+		lines = append(lines, rowStyle.Render(cursor+keyText+pad+valText+desc))
+	}
+	lines = append(lines, rowStyle.Render("   "+m.styles.headerMeta.Render("↑/↓ select · ←/→ or Space toggle · Enter save/open · Esc cancel")))
 	return strings.Join(lines, "\n")
 }
